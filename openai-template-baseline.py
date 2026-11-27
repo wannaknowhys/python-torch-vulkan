@@ -3,15 +3,15 @@
 Prompt = Qwen apply_chat_template output (user message, add_generation_prompt=True)
 with the trailing pre-placed empty think block '<think>\n\n</think>\n\n' stripped,
 so the generation prompt ends at '<|im_start|>assistant\n' and the model decides
-itself whether / how long to think. No system message (structure unchanged, only the pre-placed think block removed).
+itself whether / how long to think. No system message (same as the Qwen-template
+run -- structure unchanged, only the pre-placed think block removed).
 
-Protocol: greedy, max_new_tokens 2048,
+Protocol (same as templated-edit-test.py baseline): greedy, max_new_tokens 2048,
 StreamingBudgetForcer think_budget=None / code_budget=2048 / stop_after_code=16.
 Baseline only, no edits, no steering. Saves per-task .txt + .npz (gen_ids +
 top256, so the 590 run can compare token-by-token exactly) + summary.json.
 """
 from __future__ import annotations
-import config  # local paths (see config.py)
 
 import importlib.util
 import json
@@ -26,10 +26,10 @@ import numpy as np
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, LogitsProcessorList, StoppingCriteriaList
 
-BASE_DIR = config.LLM_INFO_GEOMETRY_DIR
+BASE_DIR = Path(r"F:\Dev\llm-info-geometry")
 WORK_DIR = Path(__file__).resolve().parent
 OUT_DIR = WORK_DIR / "runs" / "openai-template-baseline" / "baseline"
-MODEL_DIR = config.MODEL_DIR
+MODEL_DIR = BASE_DIR / "models" / "Qwen3.5-0.8B"
 TASK_IDS = ["abc390_b", "abc388_b"]
 MAX_NEW = 2048
 STOP_AFTER_CODE = 16
@@ -47,8 +47,8 @@ def _load_mod(name: str, path: Path) -> Any:
 
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    s3 = _load_mod("step3_bf", config.STEP3_BF)
-    all_at = {t["task_id"]: t for t in json.loads(config.TASKS_JSON.read_text(encoding="utf-8"))}
+    s3 = _load_mod("step3_bf", BASE_DIR / "step3-budget-forcing.py")
+    all_at = {t["task_id"]: t for t in json.loads((BASE_DIR / "livecodebench" / "tasks-100.json").read_text(encoding="utf-8"))}
     tok = AutoTokenizer.from_pretrained(str(MODEL_DIR))
     think_end_id = tok.convert_tokens_to_ids("</think>")
     tasks = []

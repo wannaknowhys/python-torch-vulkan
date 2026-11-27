@@ -12,7 +12,7 @@
 #    input (real activations: embed prefix for L0, torch chain H after
 #    L2 for L3), T=8 golden-prompt prefix.
 # New script: run in a subprocess first; aborts stay out of the main flow.
-# Run: the venv python (see config.VENV_PYTHON) probe_s2s.py
+# Run: F:\Dev\llm-info-geometry\.venv\Scripts\python.exe probe_s2s.py
 import ctypes
 import importlib.util
 import json

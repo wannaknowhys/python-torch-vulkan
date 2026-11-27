@@ -34,7 +34,6 @@
 #     mul_mat asserts !ggml_is_transposed(a) (llama.cpp: "if (!v_trans)
 #     v = ggml_cont(ctx, ggml_transpose(ctx, v))").
 #   - Random weights, M6/M7 scales (X *0.1, W *0.05); torch CPU reference.
-import config  # local paths (see config.py)
 import ctypes
 import os
 import statistics
@@ -46,7 +45,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-BIN_DIR = str(config.GGML_BIN_DIR)
+BIN_DIR = r"O:\llama.cpp\build\bin"
 GGML_F32 = 0   # ggml.h:390
 GGML_I32 = 26  # ggml.h:416
 GGML_ROPE_TYPE_NEOX = 2  # ggml.h:251
@@ -79,7 +78,7 @@ def _load(name):
 class GgmlVk:
     def __init__(self):
         if sys.platform != "win32":
-            raise RuntimeError("this script targets the Windows host (ggml Vulkan DLLs)")
+            raise RuntimeError("this script targets the Windows host (O: DLLs)")
         os.add_dll_directory(BIN_DIR)
         self.base = _load("ggml-base.dll")
         try:

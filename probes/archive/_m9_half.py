@@ -3,7 +3,6 @@
 # ancestors of R1, so they are not computed). MlpHalf: minimal fresh graph
 # (rms_norm -> gate/up -> swiglu -> down) with a random R1-like input.
 # Run: python -u _m9_half.py
-import config  # local paths (see config.py)
 import importlib.util
 import statistics
 import time
@@ -12,7 +11,7 @@ import numpy as np
 import torch
 
 spec = importlib.util.spec_from_file_location(
-    "lf", str(config.WORK_DIR / "layer-forward-vk.py"))
+    "lf", r"F:\Dev\rx590-py-explore\layer-forward-vk.py")
 lf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lf)
 

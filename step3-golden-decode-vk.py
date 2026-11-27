@@ -25,7 +25,6 @@ openai (same ChatML string with the trailing pre-placed '<think>\n\n</think>\n\n
 stripped, generation prompt ends at '<|im_start|>assistant\n', 344).
 """
 from __future__ import annotations
-import config  # local paths (see config.py)
 
 import argparse
 import ctypes
@@ -43,8 +42,8 @@ import numpy as np
 from transformers import AutoTokenizer
 
 WORK = Path(__file__).resolve().parent
-BASE_DIR = config.LLM_INFO_GEOMETRY_DIR
-MODEL_DIR = config.MODEL_DIR
+BASE_DIR = Path(r"F:\Dev\llm-info-geometry")
+MODEL_DIR = BASE_DIR / "models" / "Qwen3.5-0.8B"
 MAX_NEW = 2048
 STOP_AFTER_CODE = 16
 EOS_ID = 248044
@@ -61,7 +60,7 @@ def _load_mod(name: str, path: Path) -> Any:
 
 
 fm = _load_mod("full_model_vk", WORK / "full-model-vk.py")
-s3 = _load_mod("step3_bf", config.STEP3_BF)
+s3 = _load_mod("step3_bf", BASE_DIR / "step3-budget-forcing.py")
 
 HIDDEN = fm.HIDDEN
 VOCAB = fm.VOCAB
@@ -362,7 +361,7 @@ def main():
     t_start = time.perf_counter()
     tok = AutoTokenizer.from_pretrained(str(MODEL_DIR))
     think_end_id = int(tok.convert_tokens_to_ids("</think>"))
-    tasks = {t["task_id"]: t for t in json.loads(config.TASKS_JSON.read_text(encoding="utf-8"))}
+    tasks = {t["task_id"]: t for t in json.loads((BASE_DIR / "livecodebench" / "tasks-100.json").read_text(encoding="utf-8"))}
     row = tasks[args.task]
     prompts = build_prompts(tok, row)
     prompt_ids = prompts[args.mode]

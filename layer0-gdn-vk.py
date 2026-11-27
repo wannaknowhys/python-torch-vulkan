@@ -12,7 +12,7 @@
 #       so the caller must NOT pre-scale q for the ggml path); core=GDN(q,k,v,g,beta,S0=0);
 #       gated=RMSNorm(core, w=norm.weight RAW, no +1) * SiLU(z); out=gated@Wout.T;
 #       residual, then post norm + MLP exactly as in full layers.
-#   (2) llama.cpp llama.cpp/src/models/qwen35.cpp build_layer_attn_linear (:339-471)
+#   (2) llama.cpp O:\llama.cpp\src\models\qwen35.cpp build_layer_attn_linear (:339-471)
 #       + delta-net-base.cpp build_conv_state (:449) + build_delta_net_fused (:373):
 #       qkv reshape_3d [6144,T,1] -> transpose -> concat(conv_states [3,6144,1], ., dim 0)
 #       -> ggml_ssm_conv -> silu; view_4d q/k/v with nb1=row_size(128)=512,
@@ -33,7 +33,6 @@
 #
 # Reference: torch CPU, same F32 weights, transformers math verbatim. No P100 run.
 # Inputs: A random N(0,0.1) seq 8/32/128 seed 777; B real-token embedding prefixes 8/32.
-import config  # local paths (see config.py)
 import ctypes
 import json
 import os
@@ -47,9 +46,9 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-BIN_DIR = str(config.GGML_BIN_DIR)
-MODEL_DIR = str(config.MODEL_DIR)
-VENV_PY = str(config.VENV_PYTHON)
+BIN_DIR = r"O:\llama.cpp\build\bin"
+MODEL_DIR = r"F:\Dev\llm-info-geometry\models\Qwen3.5-0.8B"
+VENV_PY = r"F:\Dev\llm-info-geometry\.venv\Scripts\python.exe"
 LAYER = 0
 PREFIX = "model.language_model.layers.0."
 GGML_F32 = 0
@@ -76,7 +75,7 @@ def _load(name):
 class GgmlVk:
     def __init__(self):
         if sys.platform != "win32":
-            raise RuntimeError("this script targets the Windows host (ggml Vulkan DLLs)")
+            raise RuntimeError("this script targets the Windows host (O: DLLs)")
         os.add_dll_directory(BIN_DIR)
         self.base = _load("ggml-base.dll")
         self.vk = _load("ggml-vulkan.dll")

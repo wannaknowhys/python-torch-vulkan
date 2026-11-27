@@ -66,6 +66,7 @@ proofs, not a production runtime.
    `TASKS_JSON`, `STEP3_BF`, and the optional step6 paths. Every script reads
    paths from here; no script hard-codes a machine path.
 3. Run from the repo root with the venv python, e.g. `python probe_590.py`.
+4. No dedicated venv: reuse the parent project's venv (`config.VENV_PYTHON`).
 
 ## Run order / 怎么跑：M0 → Step 3
 
@@ -104,8 +105,7 @@ proofs, not a production runtime.
 
 ## DLLs and licenses / DLL 与 license
 
-- Our code: MIT (proposed — the `LICENSE` file is not added yet, pending
-  confirmation).
+- Our code: MIT (see `LICENSE`).
 - The two DLLs are build products of llama.cpp/ggml (MIT, Copyright (c)
   2023-2026 The ggml authors; source commit `f280b2698`). MIT allows binary
   redistribution provided the copyright + permission notice travels with them.
@@ -114,6 +114,8 @@ proofs, not a production runtime.
   them yourself (see Prerequisites) or, if you need one-clone runnability,
   vendor `ggml-base.dll` + `ggml-vulkan.dll` together with a copy of
   llama.cpp's `LICENSE` and a note of the source commit.
+- DLL inventory (llama.cpp build `f280b2698`, `build/bin`, Release, `BUILD_SHARED_LIBS=ON`, `GGML_VULKAN=ON`, `GGML_BACKEND_DL=OFF`): `llama.dll` 2,898,944 B, `ggml.dll` 83,968 B, `ggml-base.dll` 773,120 B, `ggml-vulkan.dll` 55,550,464 B, `ggml-cpu.dll` 1,067,008 B, `llama-common.dll` 5,212,672 B, `llama-server-impl.dll` 13,317,120 B, `mtmd.dll` 1,707,008 B; `hidden-dump.exe` 61,440 B and `llama-server.exe` 9,216 B are thin launchers (sizes from the host build; `probe_590.py` checks the files it needs).
+- `GGML_VK_VISIBLE_DEVICES` selects the Vulkan device (same role as `CUDA_VISIBLE_DEVICES`); the scripts use Vulkan device 0.
 - torch is BSD-3; we only call it, we do not distribute it.
 
 ## Files / 文件

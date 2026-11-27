@@ -10,10 +10,10 @@
 #       zero-centered (1+w)), Qwen3_5GatedDeltaNet (:547-656) +
 #       torch_recurrent_gated_delta_rule (:429-493) + Qwen3_5RMSNormGated
 #       (:204-220, raw weight, NO +1); eager_attention_forward (:717-739).
-#   (2) llama.cpp llama.cpp/src/models/qwen35.cpp build_layer_attn /
+#   (2) llama.cpp O:\llama.cpp\src\models\qwen35.cpp build_layer_attn /
 #       build_layer_attn_linear (:339-471) + delta-net-base.cpp build_conv_state
 #       (:449) + build_delta_net_fused (:373).
-#   (3) ggml ops (llama.cpp/ggml/src/ggml.c + ggml.h): get_rows returns
+#   (3) ggml ops (O:\llama.cpp\ggml\src\ggml.c + ggml.h): get_rows returns
 #       [n_embd, n_rows]; mul_mat(A,B) = A @ B.T; RMSNorm F32 only.
 #
 # Step 2 weight decision (decided BEFORE building, numbers from probe_step2.py):
@@ -50,7 +50,6 @@
 # Reference: torch CPU, same F32 weights, M9/M13 layer refs chained verbatim.
 # No P100 model run, no CUDA. Inputs: random token ids (T=8/32) + the golden
 # prompt ids (T=336, golden_prompt_ids.json).
-import config  # local paths (see config.py)
 import ctypes
 import json
 import os
@@ -64,9 +63,9 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-BIN_DIR = str(config.GGML_BIN_DIR)
-MODEL_DIR = str(config.MODEL_DIR)
-VENV_PY = str(config.VENV_PYTHON)
+BIN_DIR = r"O:\llama.cpp\build\bin"
+MODEL_DIR = r"F:\Dev\llm-info-geometry\models\Qwen3.5-0.8B"
+VENV_PY = r"F:\Dev\llm-info-geometry\.venv\Scripts\python.exe"
 SAFETENSORS = "model.safetensors-00001-of-00001.safetensors"
 GGML_F32 = 0   # ggml.h:390
 GGML_I32 = 26  # ggml.h:416
@@ -113,7 +112,7 @@ class GgmlVk:
 
     def __init__(self):
         if sys.platform != "win32":
-            raise RuntimeError("this script targets the Windows host (ggml Vulkan DLLs)")
+            raise RuntimeError("this script targets the Windows host (O: DLLs)")
         os.add_dll_directory(BIN_DIR)
         self.base = _load("ggml-base.dll")
         try:

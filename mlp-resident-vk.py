@@ -22,7 +22,6 @@
 #   - No FLASH_ATTN anywhere; no model loaded; random weights, same scales
 #     as M6 (X *0.1, W *0.05) so numbers compare directly with the M6
 #     rebuild baseline (full MLP 32x1024 = 106.23 ms median, n_timed=5).
-import config  # local paths (see config.py)
 import ctypes
 import os
 import statistics
@@ -34,7 +33,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-BIN_DIR = str(config.GGML_BIN_DIR)
+BIN_DIR = r"O:\llama.cpp\build\bin"
 GGML_F32 = 0  # ggml.h:390
 GGML_F16 = 1  # ggml.h:391
 
@@ -56,7 +55,7 @@ def _load(name):
 class GgmlVk:
     def __init__(self):
         if sys.platform != "win32":
-            raise RuntimeError("this script targets the Windows host (ggml Vulkan DLLs)")
+            raise RuntimeError("this script targets the Windows host (O: DLLs)")
         os.add_dll_directory(BIN_DIR)
         self.base = _load("ggml-base.dll")
         try:

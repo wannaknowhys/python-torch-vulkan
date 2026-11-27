@@ -1,7 +1,6 @@
 # _m9_order.py -- discriminate the seq-128 slowdown: bind 8, 32, 128 in one
 # process (all alive, like the full run) and time each; then close 8/32 and
 # re-time 128. Run: python -u _m9_order.py
-import config  # local paths (see config.py)
 import importlib.util
 import statistics
 import time
@@ -10,7 +9,7 @@ import numpy as np
 import torch
 
 spec = importlib.util.spec_from_file_location(
-    "lf", str(config.WORK_DIR / "layer-forward-vk.py"))
+    "lf", r"F:\Dev\rx590-py-explore\layer-forward-vk.py")
 lf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lf)
 

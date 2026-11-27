@@ -1,7 +1,7 @@
 # fp16_probe_vk.py — FP16 matmul probe on RX 590 Vulkan via ggml DLLs
 # Standalone (does not import custom_op_mm_vk.py). No model is loaded.
 #
-# Source evidence (vendored StreamMoE/third_party/llama.cpp, 2026-11-26):
+# Source evidence (vendored F:\Dev\StreamMoE\third_party\llama.cpp, 2026-11-26):
 # - device->fp16 = VK_KHR_16bit_storage && VK_KHR_shader_float16_int8 &&
 #   vk12 shaderFloat16  (ggml-vulkan.cpp:6443, :6667). RX 590 self-reports
 #   fp16:0 in the ggml_vulkan log line (:7333), so at least one of those is false.
@@ -24,7 +24,6 @@
 # Reference: F32 matmul of the F16-cast inputs (separates FP16 quantisation
 # error from kernel error). Tolerance: max_abs < 1e-2 vs that reference
 # (FP16 input rounding alone is ~5e-4 relative per element).
-import config  # local paths (see config.py)
 import ctypes
 import os
 import sys
@@ -32,7 +31,7 @@ import time
 
 import numpy as np
 
-BIN_DIR = str(config.GGML_BIN_DIR)
+BIN_DIR = r"O:\llama.cpp\build\bin"
 GGML_F32 = 0  # ggml.h:390
 GGML_F16 = 1  # ggml.h:391
 
@@ -54,7 +53,7 @@ def _load(name):
 class GgmlVk:
     def __init__(self):
         if sys.platform != "win32":
-            raise RuntimeError("this script targets the Windows host (ggml Vulkan DLLs)")
+            raise RuntimeError("this script targets the Windows host (O: DLLs)")
         os.add_dll_directory(BIN_DIR)
         self.base = _load("ggml-base.dll")
         try:

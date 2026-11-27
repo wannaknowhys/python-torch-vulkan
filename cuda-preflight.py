@@ -10,7 +10,6 @@ Checks, on the Windows host venv python:
   4. golden prompt ids agree with the diag npz ids.
 Prints PREFLIGHT_OK at the end. Read-only; writes nothing.
 """
-import config  # local paths (see config.py)
 import importlib.util
 import os
 
@@ -18,7 +17,7 @@ import numpy as np
 import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EXP = config.WORK_DIR
+EXP = r"F:\Dev\rx590-py-explore"
 
 
 def main():

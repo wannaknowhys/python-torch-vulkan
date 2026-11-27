@@ -21,3 +21,8 @@ __pycache__/
 *~
 *-pre-fix.*
 .venv/
+
+# backend run-output directories (moved with the rx590 work; never committed)
+gated-steer/
+m10b-fix1/
+step3-prefill-*.npz

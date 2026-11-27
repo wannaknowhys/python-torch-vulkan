@@ -1,17 +1,16 @@
 # _la_gdn_probe.py -- linear_attention scope probe (subprocess-safe, random tensors only)
-# Probes, on RX 590 Vulkan via ggml DLLs (config.GGML_BIN_DIR):
+# Probes, on RX 590 Vulkan via ggml DLLs (O:\llama.cpp\build\bin):
 #  P1 ggml_gated_delta_net (K=1, F32, S=128, H=16) vs torch recurrent GatedDeltaNet ref
 #     (transformers modeling_qwen3_5.py torch_recurrent_gated_delta_rule, verbatim math)
 #  P2 ggml_ssm_conv (d_conv=4, d_inner=6144) vs torch F.conv1d grouped
 #  P3 ggml_l2_norm (eps 1e-6) vs torch l2norm
 # No model weights, no model load. All inputs random, seed fixed.
-import config  # local paths (see config.py)
 import ctypes, os, sys, time
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-BIN_DIR = str(config.GGML_BIN_DIR)
+BIN_DIR = r"O:\llama.cpp\build\bin"
 GGML_F32 = 0
 S, H = 128, 16
 EPS = 1e-6
@@ -186,7 +185,7 @@ def main():
     probe_gdn(vk, 128)
     probe_conv_l2(vk)
     log("[done] ALL probes finished (no model loaded)")
-    with open(str(config.WORK_DIR / "_la_gdn_probe_output.txt"), "w", encoding="utf-8") as f:
+    with open(r"F:\Dev\rx590-py-explore\_la_gdn_probe_output.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(LINES) + "\n")
 
 if __name__ == "__main__":

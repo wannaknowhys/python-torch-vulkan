@@ -1,10 +1,5 @@
 """One-off patch for the 2026-11-27 ggml_cont fix (diagnosis (c)).
 
-NOTE (public staging): the fix is already applied in the three files
-below; this script is kept as the record of what changed. Do not
-re-run it -- it asserts "not already patched" and will fail on the
-already-patched files.
-
 In every full-attention graph builder that computes S = mul_mat(Kp, Qp),
 Qp/Kp are ggml_permute views (non-contiguous, nb1=8192). ggml-vulkan's
 generic mul_mat path (ggml_vk_mul_mat_q_f16) downcasts non-contiguous F32
@@ -20,7 +15,6 @@ Files patched (identical 4-line block in each):
   attention-rope-vk.py  line ~349-352  (M8 standalone attention script)
 Nothing else is changed: no weights, no RoPE, no GDN, no other op.
 """
-import config  # local paths (see config.py)
 import io
 
 OLD = (
@@ -42,9 +36,9 @@ NEW = (
 )
 
 FILES = [
-    str(config.WORK_DIR / "full-model-vk.py"),
-    str(config.WORK_DIR / "layer-forward-vk.py"),
-    str(config.WORK_DIR / "attention-rope-vk.py"),
+    r"F:\Dev\rx590-py-explore\full-model-vk.py",
+    r"F:\Dev\rx590-py-explore\layer-forward-vk.py",
+    r"F:\Dev\rx590-py-explore\attention-rope-vk.py",
 ]
 
 for path in FILES:

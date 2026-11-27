@@ -1,19 +1,17 @@
 """Step 3 prep (CPU only, no GPU): build raw + templated prompts for abc390_b,
 verify raw ids == golden_prompt_ids.json (336), dump step3-prompts.json,
 print EOS set from GenerationConfig + tokenizer ids."""
-import config  # local paths (see config.py)
 import json, os
-import numpy as np
 from pathlib import Path
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 from transformers import AutoConfig, AutoTokenizer, GenerationConfig
 
-BASE = config.LLM_INFO_GEOMETRY_DIR
+BASE = Path(r"F:\Dev\llm-info-geometry")
 WORK = Path(__file__).resolve().parent
-MODEL_DIR = config.MODEL_DIR
+MODEL_DIR = BASE / "models" / "Qwen3.5-0.8B"
 
-tasks = {t["task_id"]: t for t in json.loads(config.TASKS_JSON.read_text(encoding="utf-8"))}
+tasks = {t["task_id"]: t for t in json.loads((BASE / "livecodebench" / "tasks-100.json").read_text(encoding="utf-8"))}
 row = tasks["abc390_b"]
 raw_prompt = row["question_content"] + "\n\nWrite a complete Python program that reads from standard input and writes the answer to standard output."
 
@@ -34,13 +32,9 @@ gc = GenerationConfig.from_model_config(cfg)
 print(f"generation_config(from_model_config) eos_token_id={gc.eos_token_id!r}")
 print(f"config text eos={cfg.text_config.eos_token_id!r}")
 print(f"public tests={row['public_test_cases']}")
-# P100 baseline: the reproducible OpenAI-style run (openai-template-baseline.py).
-# (The Qwen-template P100 baseline txt is not shipped in this repo.)
-base_npz = np.load(WORK / "runs" / "openai-template-baseline" / "baseline" / "abc390_b.npz")
-base_ids = [int(x) for x in base_npz["gen_ids"]]
-base_text = str(base_npz["generated_text"])
-vis = tok(base_text, return_tensors=None)["input_ids"]
-print(f"P100 openai baseline: n_new={len(base_ids)} visible tokens={len(vis)}")
+base_txt = (WORK / "runs" / "templated-edit-test" / "baseline" / "abc390_b.txt").read_text(encoding="utf-8")
+vis = tok(base_txt, return_tensors=None)["input_ids"]
+print(f"P100 baseline txt visible tokens={len(vis)} (n_new=823, so last special tokens = {823 - len(vis)})")
 
 out = {"task_id": "abc390_b", "raw_prompt": raw_prompt, "raw_ids": [int(x) for x in raw_ids],
        "templated_prompt": templ, "templated_ids": [int(x) for x in tpl_ids],

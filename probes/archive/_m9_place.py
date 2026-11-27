@@ -2,7 +2,6 @@
 # then 8/32; time each. If the 2nd 128 is slow while the 1st stays fast, the
 # slowdown follows allocation order (later large buffers land somewhere slow)
 # and is set at bind time. Run: python -u _m9_place.py
-import config  # local paths (see config.py)
 import importlib.util
 import statistics
 import time
@@ -11,7 +10,7 @@ import numpy as np
 import torch
 
 spec = importlib.util.spec_from_file_location(
-    "lf", str(config.WORK_DIR / "layer-forward-vk.py"))
+    "lf", r"F:\Dev\rx590-py-explore\layer-forward-vk.py")
 lf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lf)
 

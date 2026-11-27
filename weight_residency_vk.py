@@ -14,7 +14,6 @@
 #   - VRAM: weight bytes + B/C bytes recorded; device free/total read before
 #     and after creating the resident instance (note: ggml suballocates in
 #     1 GiB blocks by default, so the free-delta may be block-granular or 0).
-import config  # local paths (see config.py)
 import ctypes
 import os
 import statistics
@@ -23,7 +22,7 @@ import time
 
 import numpy as np
 
-BIN_DIR = str(config.GGML_BIN_DIR)
+BIN_DIR = r"O:\llama.cpp\build\bin"
 GGML_F32 = 0  # ggml.h:390
 GGML_F16 = 1  # ggml.h:391
 
@@ -45,7 +44,7 @@ def _load(name):
 class GgmlVk:
     def __init__(self):
         if sys.platform != "win32":
-            raise RuntimeError("this script targets the Windows host (ggml Vulkan DLLs)")
+            raise RuntimeError("this script targets the Windows host (O: DLLs)")
         os.add_dll_directory(BIN_DIR)
         self.base = _load("ggml-base.dll")
         try:

@@ -1,7 +1,6 @@
-import config  # local paths (see config.py)
 import numpy as np
 
-d = np.load(str(config.WORK_DIR / "full-model-prefill-336.npz"))
+d = np.load(r'F:\Dev\rx590-py-explore\full-model-prefill-336.npz')
 print('keys:', sorted(d.files))
 for k in sorted(d.files):
     a = d[k]

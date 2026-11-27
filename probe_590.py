@@ -1,8 +1,8 @@
 """probe_590.py -- RX 590 Python 探索最小探针 (2026-11-26)
 
-只做侦察, 不加载模型、不下载、不写系统盘。
+只做侦察, 不加载模型、不下载、不写 C:。
 用 llm-info-geometry 的 .venv Python 跑:
-  the venv python (see config.VENV_PYTHON) probe_590.py
+  F:\\Dev\\llm-info-geometry\\.venv\\Scripts\\python.exe F:\\Dev\\rx590-py-explore\\probe_590.py
 
 验证项:
   0. Python 版本 / 解释器路径
@@ -19,7 +19,6 @@
   7. hidden-dump.exe --help: 不加载模型, 只看 usage
 """
 
-import config  # local paths (see config.py)
 import ctypes
 import importlib
 import importlib.util
@@ -27,8 +26,8 @@ import os
 import subprocess
 import sys
 
-BIN = str(config.GGML_BIN_DIR)
-GGUF = str(config.MODEL_GGUF)
+BIN = r"O:\llama.cpp\build\bin"
+GGUF = r"F:\Dev\llm-info-geometry\models\Qwen3.5-0.8B-GGUF\Qwen3.5-0.8B-BF16.gguf"
 
 
 def section(title):
@@ -82,16 +81,16 @@ print("fake DMD: n_snapshots=%d max|lambda|=%.4f (numpy SVD/eig 在 CPU 上可�
 
 section("4. 关键文件")
 for p in (GGUF,
-          str(config.MODEL_DIR),
+          r"F:\Dev\llm-info-geometry\models\Qwen3.5-0.8B",
           BIN + r"\llama.dll",
           BIN + r"\ggml-vulkan.dll",
           BIN + r"\ggml.dll",
           BIN + r"\ggml-base.dll",
           BIN + r"\hidden-dump.exe",
           BIN + r"\llama-server.exe",
-          str(config.LLAMA_PREBUILT_DIR / "llama-server.exe"),
-          str(config.LLAMA_PREBUILT_DIR / "llama-cli.exe"),
-          str(config.DIRECTML_NUPKG)):
+          r"F:\Dev\computer-use\llama-b10868-bin-win-vulkan-x64\llama-server.exe",
+          r"F:\Dev\computer-use\llama-b10868-bin-win-vulkan-x64\llama-cli.exe",
+          r"F:\Dev\microsoft.ai.directml.1.12.1.nupkg"):
     ok = os.path.exists(p)
     print("  %-8s %s%s" % ("EXISTS" if ok else "MISSING", p,
                             (" (%d bytes)" % os.path.getsize(p)) if ok else ""))

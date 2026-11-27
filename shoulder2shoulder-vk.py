@@ -20,7 +20,7 @@
 # Phase 3: single-op probes on the worst layer(s) with real values.
 # Phase 4: save shoulder2shoulder.npz + print the summary tables.
 # No model repair, no Step 3, no tolerance relaxation.
-# Run: the venv python (see config.VENV_PYTHON) shoulder2shoulder-vk.py
+# Run: F:\Dev\llm-info-geometry\.venv\Scripts\python.exe shoulder2shoulder-vk.py
 import ctypes
 import importlib.util
 import json

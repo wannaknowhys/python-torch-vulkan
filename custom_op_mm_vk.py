@@ -34,7 +34,6 @@
 #   - Backward is implemented with the SAME ggml mm helper. If a ggml backward
 #     call raises, it falls back to CPU torch mm and sets BACKWARD_FALLBACK_CPU
 #     + prints a clear warning. It is NEVER silently reported as Vulkan backward.
-import config  # local paths (see config.py)
 import ctypes
 import os
 import sys
@@ -43,7 +42,7 @@ import time
 import numpy as np
 import torch
 
-BIN_DIR = str(config.GGML_BIN_DIR)
+BIN_DIR = r"O:\llama.cpp\build\bin"
 GGML_F32 = 0  # enum ggml_type, ggml.h:390
 
 # Set before any DLL load / vk init (parsed at ggml_vk instance init).
@@ -71,7 +70,7 @@ class GgmlVk:
 
     def __init__(self):
         if sys.platform != "win32":
-            raise RuntimeError("this script targets the Windows host (ggml Vulkan DLLs)")
+            raise RuntimeError("this script targets the Windows host (O: DLLs)")
         os.add_dll_directory(BIN_DIR)
         self.base = _load("ggml-base.dll")
         try:

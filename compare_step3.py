@@ -1,21 +1,19 @@
 """Compare 590 Step-3 outputs vs baselines (CPU numpy only, no GPU).
-Usage: compare_step3.py <mode>  (raw|openai), task abc390_b.
-  raw:    vs step6 history npz (top256_idx[:,0] = greedy gen ids;
-          see config.STEP6_HISTORY_NPZ) + the step6 txt
-          (llm-info-geometry runs/step6-Qwen3.5-0.8B-raw30/abc390_b.txt).
+Usage: compare_step3.py <mode>  (raw|qwen|openai), task abc390_b.
+  raw:    vs O: step6 history npz (top256_idx[:,0] = greedy gen ids) + F: txt.
+  qwen:   vs runs/templated-edit-test/baseline/abc390_b.txt (re-tokenized; the
+          P100 run saved no ids -- visible text is 821 tokens, n_new=823, so the
+          last 2 tokens are special tokens not in the txt).
   openai: vs runs/openai-template-baseline/baseline/abc390_b.npz (exact gen_ids).
-NOTE: the "qwen" mode was removed in the public staging: its P100 baseline
-outputs are not shipped in this repo (see step3-golden.md).
 Prints: n tokens both sides, first divergence (index, vk id, ref id, top1/top2
 prob gap at that step), Top-1 agreement, Top-256 overlap stats, text equality.
 """
-import config  # local paths (see config.py)
 import json, sys
 from pathlib import Path
 import numpy as np
 
-WORK = config.WORK_DIR
-BASE = config.LLM_INFO_GEOMETRY_DIR
+WORK = Path(r"F:\Dev\rx590-py-explore")
+BASE = Path(r"F:\Dev\llm-info-geometry")
 
 
 def first_div(a, b):
@@ -36,9 +34,9 @@ def main():
     vk_text = str(vk["generated_text"])
     print(f"[{mode}] vk n_new={len(vk_ids)} passed={bool(vk['passed'])}")
     if mode == "raw":
-        hist = np.load(str(config.STEP6_HISTORY_NPZ))
+        hist = np.load(r"O:\llm-info-geometry\runs\step6-Qwen3.5-0.8B-raw30\abc390_b.npz")
         ref_ids = hist["top256_idx"][:, 0].astype(int)
-        ref_text = config.STEP6_HISTORY_TXT.read_text(encoding="utf-8")
+        ref_text = (BASE / "runs" / "step6-Qwen3.5-0.8B-raw30" / "abc390_b.txt").read_text(encoding="utf-8")
         print(f"[raw] history n_new={len(ref_ids)} (npz top256 rows) txt_bytes={len(ref_text.encode())}")
         d = first_div(vk_ids, ref_ids)
         print(f"[raw] first_divergence={d}")
@@ -65,6 +63,20 @@ def main():
                     break
             else:
                 print(f"[raw] text prefix equal, len vk={len(vk_text)} ref={len(ref_text)}")
+    elif mode == "qwen":
+        ref_text = (WORK / "runs" / "templated-edit-test" / "baseline" / "abc390_b.txt").read_text(encoding="utf-8")
+        summ = json.loads((WORK / "runs" / "templated-edit-test" / "summary.json").read_text(encoding="utf-8"))
+        row = [r for r in summ["rows"] if r["mode"] == "baseline" and r["task_id"] == task][0]
+        print(f"[qwen] P100 baseline n_new={row['new_tokens']} pass={row['pass']} tests={row['tests_passed']} "
+              f"closed={row['closed']} truncated={row['truncated']} (no ids saved; txt only)")
+        print(f"[qwen] text_equal={vk_text == ref_text}")
+        if vk_text != ref_text:
+            for j, (a, b) in enumerate(zip(vk_text, ref_text)):
+                if a != b:
+                    print(f"[qwen] first text char diff at {j}: vk={vk_text[max(0,j-40):j+40]!r} ref={ref_text[max(0,j-40):j+40]!r}")
+                    break
+            else:
+                print(f"[qwen] text prefix equal, len vk={len(vk_text)} ref={len(ref_text)}")
     elif mode == "openai":
         ref = np.load(WORK / "runs" / "openai-template-baseline" / "baseline" / "abc390_b.npz")
         ref_ids = ref["gen_ids"].astype(int)

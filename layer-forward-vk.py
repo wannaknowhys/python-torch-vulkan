@@ -12,7 +12,7 @@
 #       256 of each 512-block) and gate (last 256); q_norm/k_norm are per-head
 #       256-dim RMSNorm BEFORE RoPE; attn_out * sigmoid(gate) BEFORE o_proj;
 #       RMSNorm weight is ZERO-CENTERED: y = rms(x) * (1 + w); pre-norm residuals.
-#   (2) llama.cpp llama.cpp/src/models/qwen35.cpp build_layer_attn: same order
+#   (2) llama.cpp O:\llama.cpp\src\models\qwen35.cpp build_layer_attn: same order
 #       ("joint QG projection, QG split, Q norm, KV projection, K norm, RoPE,
 #       attention"); Q/gate split is ggml_view_3d with stride 512 per head and
 #       gate offset 256 -- i.e. per-head, NOT first-half/second-half of 4096.
@@ -44,7 +44,6 @@
 #      input. This is a realistic-magnitude input, NOT the true layer-3 input
 #      (that would be the output of layers 0-2); it tests the layer on
 #      embedding-scale activations. Tier B runs at seq 8 and 32 (prefixes).
-import config  # local paths (see config.py)
 import ctypes
 import json
 import os
@@ -58,8 +57,8 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-BIN_DIR = str(config.GGML_BIN_DIR)
-MODEL_DIR = str(config.MODEL_DIR)
+BIN_DIR = r"O:\llama.cpp\build\bin"
+MODEL_DIR = r"F:\Dev\llm-info-geometry\models\Qwen3.5-0.8B"
 LAYER = 3
 PREFIX = "model.language_model.layers.3."
 GGML_F32 = 0   # ggml.h:390
@@ -95,7 +94,7 @@ def _load(name):
 class GgmlVk:
     def __init__(self):
         if sys.platform != "win32":
-            raise RuntimeError("this script targets the Windows host (ggml Vulkan DLLs)")
+            raise RuntimeError("this script targets the Windows host (O: DLLs)")
         os.add_dll_directory(BIN_DIR)
         self.base = _load("ggml-base.dll")
         try:

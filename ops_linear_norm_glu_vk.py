@@ -2,11 +2,11 @@
 # Forward first, then backward via the direct *_BACK ops. No model is loaded;
 # all inputs are random small tensors. Shapes are the real 0.8B shapes
 # (hidden 1024, intermediate 3584, rms_norm_eps 1e-06 from
-# llm-info-geometry\models/Qwen3.5-0.8B/config.json, attention_bias false
+# F:\Dev\llm-info-geometry\models\Qwen3.5-0.8B\config.json, attention_bias false
 # -- so the real Qwen linears have NO bias; bias is tested here as a generic
 # linear+bias op, and the no-bias case is the mm already verified).
 #
-# Source evidence (vendored StreamMoE/third_party/llama.cpp, 2026-11-26):
+# Source evidence (vendored F:\Dev\StreamMoE\third_party\llama.cpp, 2026-11-26):
 #   ggml.h:899   ggml_add(ctx, a, b)
 #   ggml.h:965   ggml_mul(ctx, a, b)
 #   ggml.h:1195  ggml_silu(ctx, a);  ggml.h:1205 ggml_silu_back(ctx, a=dy, b=x)
@@ -54,7 +54,6 @@
 #     custom_op for these ops yet (that is the next step once the ops pass).
 #   - Bias grad is a row-sum reduction; it is done in numpy and labelled
 #     as such, not claimed as a Vulkan op.
-import config  # local paths (see config.py)
 import ctypes
 import os
 import statistics
@@ -66,7 +65,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-BIN_DIR = str(config.GGML_BIN_DIR)
+BIN_DIR = r"O:\llama.cpp\build\bin"
 GGML_F32 = 0  # ggml.h:390
 GGML_F16 = 1  # ggml.h:391
 GGML_GLU_SWIGLU = 2  # ggml.h:626
@@ -90,7 +89,7 @@ def _load(name):
 class GgmlVk:
     def __init__(self):
         if sys.platform != "win32":
-            raise RuntimeError("this script targets the Windows host (ggml Vulkan DLLs)")
+            raise RuntimeError("this script targets the Windows host (O: DLLs)")
         os.add_dll_directory(BIN_DIR)
         self.base = _load("ggml-base.dll")
         try:

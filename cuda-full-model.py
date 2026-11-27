@@ -29,7 +29,7 @@ Method (deliberately boring, to keep the comparison clean):
     npz already holds them; T=336 cpu hidden is saved for the cross-check
     record). Sampled layers (L3..L23) saved for T=336, cuda + cpu.
 
-Run: the venv python (see config.VENV_PYTHON) cuda-full-model.py
+Run: F:\\Dev\\llm-info-geometry\\.venv\\Scripts\\python.exe cuda-full-model.py
   (long: GDN recurrent loop is 18 layers x T small CUDA kernels; run in
   background, output to cuda-full-model-output.txt).
 """

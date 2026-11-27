@@ -2,14 +2,13 @@
 # Run: python -u _m9_debug.py  (unbuffered so the crash point is visible)
 # NOTE: one Graph is single-use (alloc_ctx_tensors cannot run twice on one
 # ctx), so every stage builds a fresh Graph and runs only its own node.
-import config  # local paths (see config.py)
 import importlib.util
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 spec = importlib.util.spec_from_file_location(
-    "lf", str(config.WORK_DIR / "layer-forward-vk.py"))
+    "lf", r"F:\Dev\rx590-py-explore\layer-forward-vk.py")
 lf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lf)
 

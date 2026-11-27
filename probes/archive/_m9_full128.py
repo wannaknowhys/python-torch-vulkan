@@ -1,6 +1,5 @@
 # _m9_full128.py -- is the seq-128 full-layer 53ms real in isolation?
 # Fresh process, only a seq-128 ResidentLayer: time it, then a second instance.
-import config  # local paths (see config.py)
 import importlib.util
 import statistics
 import time
@@ -8,7 +7,7 @@ import time
 import numpy as np
 
 spec = importlib.util.spec_from_file_location(
-    "lf", str(config.WORK_DIR / "layer-forward-vk.py"))
+    "lf", r"F:\Dev\rx590-py-explore\layer-forward-vk.py")
 lf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lf)
 

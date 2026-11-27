@@ -1,7 +1,6 @@
 # _m9_place2.py -- is the slow 2nd 128 about CONCURRENT large buffers or about
 # cumulative allocation order? Bind 128a (fast), CLOSE it, bind 128b: fast or
 # slow? Then bind 128c while 128b is alive. Run: python -u _m9_place2.py
-import config  # local paths (see config.py)
 import importlib.util
 import statistics
 import time
@@ -10,7 +9,7 @@ import numpy as np
 import torch
 
 spec = importlib.util.spec_from_file_location(
-    "lf", str(config.WORK_DIR / "layer-forward-vk.py"))
+    "lf", r"F:\Dev\rx590-py-explore\layer-forward-vk.py")
 lf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lf)
 

@@ -16,7 +16,7 @@
 #     (tensor_get after alloc+set, no compute) vs the same ALL arrays.
 #     Big weights checked whole: embed (248320x1024), L3 q/o/mlp, L0 qkv.
 # Does NOT modify full-model-vk.py (imports it as a module).
-# Run: the venv python (see config.VENV_PYTHON) weight-check.py
+# Run: F:\Dev\llm-info-geometry\.venv\Scripts\python.exe weight-check.py
 import importlib.util
 import json
 import os

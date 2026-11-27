@@ -21,7 +21,6 @@ Outputs (stdout, redirect to cuda-compare-output.txt):
   * sampled-layer max_abs per layer, all three pairs, T=336
 Read-only w.r.t. model/data files; writes nothing.
 """
-import config  # local paths (see config.py)
 import os
 
 import numpy as np
@@ -29,7 +28,7 @@ import torch
 from safetensors import safe_open
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MODEL_DIR = str(config.MODEL_DIR)
+MODEL_DIR = r"F:\Dev\llm-info-geometry\models\Qwen3.5-0.8B"
 SAFETENSORS = "model.safetensors-00001-of-00001.safetensors"
 EPS = 1e-6
 SAMPLED = [3, 7, 11, 15, 19, 23]

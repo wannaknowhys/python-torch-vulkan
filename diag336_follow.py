@@ -6,12 +6,11 @@
 #  (3) is the worst token's error systematic across positions (same token,
 #      other positions)?
 #  (4) hidden RMS per position (not just max) vs logits error.
-import config  # local paths (see config.py)
 import numpy as np
 import torch
 from safetensors import safe_open
 
-BASE = str(config.WORK_DIR)
+BASE = r"F:\Dev\rx590-py-explore"
 d = np.load(BASE + r"\diag-336-full-logits.npz")
 vk_l, ref_l = d["vk_logits"].astype(np.float64), d["ref_logits"].astype(np.float64)
 vk_h, ref_h = d["vk_hidden"].astype(np.float64), d["ref_hidden"].astype(np.float64)
@@ -34,7 +33,7 @@ print(f"[follow] pos327: mean_err={pm[327]:+.3e} std={ps[327]:.3e} "
 
 # (2) dot-product decomposition. Need final-normed hidden: Hf = rmsnorm(H, 1+w).
 # Recompute exactly as fm._rmsnorm_torch: x / sqrt(mean(x^2)+eps) * (1+w).
-with safe_open(str(config.MODEL_DIR / "model.safetensors-00001-of-00001.safetensors"),
+with safe_open(r"F:\Dev\llm-info-geometry\models\Qwen3.5-0.8B\model.safetensors-00001-of-00001.safetensors",
                framework="pt") as f:
     emb = f.get_tensor("model.language_model.embed_tokens.weight").float().numpy().astype(np.float64)  # (248320,1024)
     wfin = f.get_tensor("model.language_model.norm.weight").float().numpy().astype(np.float64)        # (1024,)

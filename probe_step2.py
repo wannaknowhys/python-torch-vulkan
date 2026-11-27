@@ -1,10 +1,9 @@
 # probe_step2.py -- Step 2 pre-flight: config, weight inventory, golden prompt tokens.
-import config  # local paths (see config.py)
 import json, os
 import numpy as np
 from safetensors import safe_open
 
-MODEL_DIR = str(config.MODEL_DIR)
+MODEL_DIR = r"F:\Dev\llm-info-geometry\models\Qwen3.5-0.8B"
 path = os.path.join(MODEL_DIR, "model.safetensors-00001-of-00001.safetensors")
 with open(os.path.join(MODEL_DIR, "config.json")) as f:
     cfg = json.load(f)
@@ -53,7 +52,7 @@ for k, shape, dtype, n in names:
         print("[safetensors] non-BF16 tensor:", k, shape, dtype)
 
 # golden prompt
-with open(config.TASKS_JSON, encoding="utf-8") as f:
+with open(r"F:\Dev\llm-info-geometry\livecodebench\tasks-100.json", encoding="utf-8") as f:
     tasks = json.load(f)
 task = [t for t in tasks if t["task_id"] == "abc390_b"][0]
 prompt = task["question_content"] + "\n\nWrite a complete Python program that reads from standard input and writes the answer to standard output."
@@ -66,7 +65,7 @@ print("[golden] tokens default =", len(ids_default), "| add_special_tokens=False
 print("[golden] ids[:12] =", ids_default[:12])
 print("[golden] ids[-8:] =", ids_default[-8:])
 print("[golden] public tests =", task["public_test_cases"])
-with open(config.WORK_DIR / "golden_prompt_ids.json", "w") as f:
+with open(r"F:\Dev\rx590-py-explore\golden_prompt_ids.json", "w") as f:
     json.dump({"task_id": "abc390_b", "input_ids": ids_default, "prompt": prompt}, f)
 print("[golden] wrote golden_prompt_ids.json, T =", len(ids_default))
 
