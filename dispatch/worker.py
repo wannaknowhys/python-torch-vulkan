@@ -118,7 +118,12 @@ class Worker:
     def _args_for(self, run: dict[str, Any]) -> argparse.Namespace:
         args = run_gated.build_parser().parse_args([])
         run_gated._apply_run_dict(args, run)
-        args.device = run.get("backend", self.backend_name)
+        # The worker always runs on its own backend. The run's "backend"
+        # is only a queue hint (backend_hint / claim preference), not an
+        # instruction: a row stolen by another backend's worker must run
+        # on THAT worker's backend, or the gate conventions and output
+        # writer would mismatch the backend the worker actually holds.
+        args.device = self.backend_name
         # Provenance for the per-task summary (the job's main sets this
         # after loading vectors; the worker loads them in start()).
         args.vectors = str(self.job_cfg.VECTORS_DEFAULT)
