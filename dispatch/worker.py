@@ -119,6 +119,9 @@ class Worker:
         args = run_gated.build_parser().parse_args([])
         run_gated._apply_run_dict(args, run)
         args.device = run.get("backend", self.backend_name)
+        # Provenance for the per-task summary (the job's main sets this
+        # after loading vectors; the worker loads them in start()).
+        args.vectors = str(self.job_cfg.VECTORS_DEFAULT)
         # Worker rule: chunked prefill only (see module docstring).
         args.no_prefill = False
         args.prefill_chunk = int(run.get("prefill_chunk", self.chunk_size))
