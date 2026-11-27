@@ -1,5 +1,9 @@
 """Step 3-gated: P2-gated trig_orthj closed-loop decode of raw30_focus on RX 590.
 
+Step 4 (2026-11-27): gate / strategy / tasks / output / vectors / scoring
+now live in core/ (llm-info-geometry); this file is the RX 590 backend
+over core. BASE_DIR comes from config.py, not a hardcoded path.
+
 WHAT THIS IS
   The online closed loop from findings SS19-SS20 / SS39, ported to the 590
   decode graph: when the P2 gate fires (o19_win64 <= -3.1 at t >= 512),
@@ -98,10 +102,20 @@ import importlib.util
 import json
 import os
 import re
+import sys
 import time
-from collections import deque
 from pathlib import Path
 from typing import Any
+
+import config
+
+sys.path.insert(0, str(config.LLM_INFO_GEOMETRY_DIR))
+
+from core import output as core_output
+from core import scoring as core_scoring
+from core import strategy as core_strategy
+from core import tasks as core_tasks
+from core import vectors as core_vectors
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
@@ -109,7 +123,7 @@ import numpy as np
 from transformers import AutoTokenizer
 
 WORK = Path(__file__).resolve().parent
-BASE_DIR = Path(r"F:\Dev\llm-info-geometry")
+BASE_DIR = config.LLM_INFO_GEOMETRY_DIR
 MODEL_DIR = BASE_DIR / "models" / "Qwen3.5-0.8B"
 MAX_NEW = 2048
 STOP_AFTER_CODE = 16
@@ -117,24 +131,15 @@ EOS_ID = 248044
 THINK_SUFFIX = "<think>\n\n</think>\n\n"
 
 # --- Gated-steering constants (settled; see module docstring) ---
-ALPHA_DEFAULT = 0.25
-GATE_THRESH_DEFAULT = -3.1
-GATE_MIN_T_DEFAULT = 512
-GATE_WINDOW_DEFAULT = 64
-EXIT_RECOVER_THRESH_DEFAULT = -2.0  # p3 recover exit: o19_win64 >= -2.0 (hysteresis band vs -3.1 turn-on)
+# Shared defaults live in core.strategy (Step 4); these are aliases.
+ALPHA_DEFAULT = core_strategy.ALPHA_DEFAULT
+GATE_THRESH_DEFAULT = core_strategy.GATE_THRESH_DEFAULT
+GATE_MIN_T_DEFAULT = core_strategy.GATE_MIN_T_DEFAULT
+GATE_WINDOW_DEFAULT = core_strategy.GATE_WINDOW_DEFAULT
+EXIT_RECOVER_THRESH_DEFAULT = core_strategy.EXIT_RECOVER_THRESH_DEFAULT
 STEER_LAYERS = (15, 19)
 GATE_LAYER = 19
 VECTORS_DEFAULT = WORK / "gated-steer-vectors.npz"
-STEP7_FOCUS_SUMMARY = (
-    BASE_DIR / "runs" / "step7-raw30_focus-trig_orthj_a0.25_t0" / "summary.json"
-)
-# Fallback: raw30_focus 22 in step7 summary order (16 truncated + 6 PASS).
-FOCUS_FALLBACK = [
-    "abc387_b", "abc388_b", "abc389_b", "abc390_d", "abc389_a", "abc391_a",
-    "abc387_a", "abc388_a", "abc390_b", "abc387_c", "abc388_d", "abc389_d",
-    "abc391_d", "abc394_c", "abc387_f", "abc388_g", "abc388_f", "abc389_g",
-    "abc389_f", "abc390_e", "abc390_g", "abc390_f",
-]
 
 
 def _load_mod(name: str, path: Path) -> Any:
@@ -147,7 +152,6 @@ def _load_mod(name: str, path: Path) -> Any:
 
 
 fm = _load_mod("full_model_vk", WORK / "full-model-vk.py")
-s3 = _load_mod("step3_bf", BASE_DIR / "step3-budget-forcing.py")
 
 HIDDEN = fm.HIDDEN
 VOCAB = fm.VOCAB
@@ -301,6 +305,9 @@ class GatedDecodeFullModel:
         # values are set in step() via tensor_set, like ids_leaf/pos/mask.
         # The leaf is a CONSTANT vector per step: 0 when off, alpha*v_orthj
         # when on. No per-step projection, no one-step lag (settled formula).
+        # Step 4: the gate / trigger / exit state machine lives in
+        # core.strategy (590 call order preserved: the leaf for a step is
+        # decided from the latched state BEFORE observe; see step()).
         self.alpha = float(alpha)
         self.strategy = strategy
         self.prompt_len = int(prompt_len)
@@ -309,10 +316,15 @@ class GatedDecodeFullModel:
         self.exit_mode = exit_mode
         self.exit_steps = int(exit_steps)
         self.exit_recover_thresh = float(exit_recover_thresh)
+        self._gate = core_strategy.SteeringStrategy(
+            strategy=strategy, alpha=alpha, gate_thresh=gate_thresh,
+            gate_min_t=gate_min_t, gate_window=gate_window,
+            exit=exit_mode, exit_steps=exit_steps,
+            exit_recover_thresh=exit_recover_thresh,
+            finalize_any_open=True, episode_steps_any_strategy=True)
         self.steer_zero = np.zeros((HIDDEN,), dtype=np.float32)
         self.steer_delta = {
-            li: np.ascontiguousarray((self.alpha * steer_vecs[li]).astype(np.float32))
-            for li in STEER_LAYERS
+            li: self._gate.steering_delta(steer_vecs[li]) for li in STEER_LAYERS
         }
         assert all(abs(float(np.linalg.norm(v)) - self.alpha) < 1e-6
                    for v in self.steer_delta.values()), "steer delta norm must be exactly alpha"
@@ -322,17 +334,34 @@ class GatedDecodeFullModel:
             self.uploads.append((p, self.steer_zero.copy()))
             self.steer_leaf[li] = p
         self.dw_orthj19 = np.ascontiguousarray(dw_orthj19.astype(np.float32))
-        self.o19_window: deque[float] = deque(maxlen=int(gate_window))
-        self.o19_series: list[float] = []        # per absolute pos
-        self.o19_win64_series: list[float] = []  # per absolute pos
         self.o19_winlen_series: list[int] = []
-        self.latched = (strategy == "always")
         self.trigger_pos: int | None = None
         self.would_trigger_pos: int | None = None  # none mode: first pos where the gate WOULD have fired
-        self.steer_active_steps = 0
-        self.episodes: list[dict[str, Any]] = []
-        self._episode_start: int | None = None
-        self._episode_steered_steps = 0
+
+    # -- core-owned gate state (read-only views for run_task) --
+    @property
+    def latched(self) -> bool:
+        return self._gate.active
+
+    @property
+    def o19_series(self) -> list[float]:
+        return self._gate.o19_trace
+
+    @property
+    def o19_win64_series(self) -> list[float]:
+        return self._gate.o19_win64_trace
+
+    @property
+    def steer_active_steps(self) -> int:
+        return self._gate.active_steps
+
+    @property
+    def episodes(self) -> list[dict[str, Any]]:
+        # The 590 output schema keeps the original 4-key episode records;
+        # core also records o19_win64_on/off (step7 shape).
+        return [{"t_on": e["t_on"], "t_off": e["t_off"],
+                 "exit_reason": e["exit_reason"],
+                 "steered_steps": e["steered_steps"]} for e in self._gate.episodes]
 
     def _steer_active(self, pos: int) -> bool:
         """Whether the steer leaf is non-zero at absolute position pos."""
@@ -343,7 +372,7 @@ class GatedDecodeFullModel:
             # (pos == P-1); every decode position is steered. Feed positions
             # before P-1 are never steered, in step7 or here.
             return pos >= self.prompt_len - 1
-        return self.latched  # gated / p3 (latched; p3 exits via the gate block)
+        return self._gate.active  # gated / p3 (latched; p3 exits via the gate block)
 
     def _set_steer_leaves(self, pos: int) -> bool:
         active = self._steer_active(pos)
@@ -351,6 +380,11 @@ class GatedDecodeFullModel:
             arr = self.steer_delta[li] if active else self.steer_zero
             self.b.ggml_backend_tensor_set(
                 self.steer_leaf[li], arr.ctypes.data_as(ctypes.c_void_p), 0, arr.nbytes)
+        if active:
+            # Counts the step (590 order: the leaf was set BEFORE this
+            # step's compute, so the trigger step itself is not counted
+            # -- the gate fires in step() after the compute).
+            self._gate.note_steered_step()
         return active
 
     def bind(self):
@@ -431,10 +465,8 @@ class GatedDecodeFullModel:
         NEXT step are written back on the host before returning."""
         b = self.b
         # --- GATED-STEER (new): set steer leaves BEFORE graph_compute. ---
-        if self._set_steer_leaves(pos):
-            self.steer_active_steps += 1
-            if self._episode_start is not None:
-                self._episode_steered_steps += 1
+        # (Steered-step counting happens inside _set_steer_leaves.)
+        self._set_steer_leaves(pos)
         ids = np.array([tok_id], dtype=np.int32)
         pp = np.array([pos], dtype=np.int32)
         mask = np.full((self.Tmax + 1,), -np.inf, dtype=np.float32)
@@ -461,43 +493,22 @@ class GatedDecodeFullModel:
         # carries a +alpha*(v_orthj19 . dw_orthj19) ~= +0.18 offset from the
         # L19 steer term itself -- small vs the 1.1 hysteresis band, so a
         # recover exit still means genuine recovery.
+        # Step 4: the state machine lives in core.strategy; this block only
+        # feeds it o19/pos and prints its events.
         h19 = sampled[GATE_LAYER]
         o19 = float(np.dot(h19.astype(np.float64), self.dw_orthj19.astype(np.float64)))
-        self.o19_window.append(o19)
-        win64 = float(np.mean(self.o19_window))
-        self.o19_series.append(o19)
-        self.o19_win64_series.append(win64)
-        self.o19_winlen_series.append(len(self.o19_window))
-        if self.strategy in ("gated", "p3"):
-            if not self.latched and pos >= self.gate_min_t and win64 <= self.gate_thresh:
-                self.latched = True
-                if self.trigger_pos is None:
-                    self.trigger_pos = pos
-                self._episode_start = pos
-                self._episode_steered_steps = 0
-                print(f"[gate] TRIGGER t={pos} o19_win64={win64:.4f} <= {self.gate_thresh}", flush=True)
-            elif self.latched and self.strategy == "p3":
-                # P3 exit: leave steering on only until the trajectory
-                # recovers (or the fixed steered-step budget is spent), then
-                # turn off and re-arm -- the gate can fire a later episode.
-                exit_reason = None
-                if self.exit_mode == "recover" and win64 >= self.exit_recover_thresh:
-                    exit_reason = "recover"
-                elif self.exit_mode == "fixed" and self._episode_steered_steps >= self.exit_steps:
-                    exit_reason = "fixed"
-                if exit_reason is not None:
-                    self.latched = False
-                    self.episodes.append({"t_on": self._episode_start, "t_off": pos,
-                                          "exit_reason": exit_reason,
-                                          "steered_steps": self._episode_steered_steps})
-                    print(f"[gate] EXIT t={pos} reason={exit_reason} o19_win64={win64:.4f} "
-                          f"episode_steered_steps={self._episode_steered_steps}", flush=True)
-                    self._episode_start = None
-                    self._episode_steered_steps = 0
-        elif (self.strategy == "none" and self.would_trigger_pos is None
-                and pos >= self.gate_min_t and win64 <= self.gate_thresh):
+        ev = self._gate.observe(o19, pos)
+        self.o19_winlen_series.append(len(self._gate.monitor))
+        if ev["triggered"]:
+            if self.trigger_pos is None:
+                self.trigger_pos = pos
+            print(f"[gate] TRIGGER t={pos} o19_win64={ev['win64']:.4f} <= {self.gate_thresh}", flush=True)
+        elif ev["exited"]:
+            print(f"[gate] EXIT t={pos} reason={ev['exit_reason']} o19_win64={ev['win64']:.4f} "
+                  f"episode_steered_steps={ev['episode']['steered_steps']}", flush=True)
+        elif ev["would_triggered"]:
             self.would_trigger_pos = pos
-            print(f"[gate] WOULD-TRIGGER t={pos} o19_win64={win64:.4f} <= {self.gate_thresh} (none mode: steering stays off)", flush=True)
+            print(f"[gate] WOULD-TRIGGER t={pos} o19_win64={ev['win64']:.4f} <= {self.gate_thresh} (none mode: steering stays off)", flush=True)
         for li, rb in self.readbacks.items():
             if fm.LAYER_TYPES[li] == "full_attention":
                 kr = np.empty((512,), dtype=np.float32)
@@ -531,12 +542,7 @@ class GatedDecodeFullModel:
 
     def finalize_episodes(self, last_pos: int) -> None:
         """Close any still-open episode at end of generation (t_off None)."""
-        if self._episode_start is not None:
-            self.episodes.append({"t_on": self._episode_start, "t_off": None,
-                                  "exit_reason": "still-on-at-end",
-                                  "steered_steps": self._episode_steered_steps})
-            self._episode_start = None
-            self._episode_steered_steps = 0
+        self._gate.finalize_episode(last_pos)
 
     def close(self):
         if self.buf and self.vk._buffer_free is not None:
@@ -563,30 +569,6 @@ def build_prompts(tok, task_row):
     return {"raw": [int(x) for x in raw_ids],
             "qwen": [int(x) for x in qwen_ids],
             "openai": [int(x) for x in openai_ids]}
-
-
-def load_focus_tasks():
-    """raw30_focus 22 task ids in step7 summary order."""
-    if STEP7_FOCUS_SUMMARY.exists():
-        rows = json.loads(STEP7_FOCUS_SUMMARY.read_text(encoding="utf-8"))["tasks"]
-        ids = [r["task_id"] for r in rows]
-        assert len(ids) == 22, f"step7 focus summary has {len(ids)} tasks, expected 22"
-        return ids, str(STEP7_FOCUS_SUMMARY)
-    return list(FOCUS_FALLBACK), "hardcoded fallback (step7 summary missing)"
-
-
-def load_vectors(path: Path):
-    """Load + verify gated-steer-vectors.npz. Returns (steer_vecs, dw_orthj19)."""
-    z = np.load(str(path))
-    need = ("trig_orthj_15", "trig_orthj_19", "dw_orthj_15", "dw_orthj_19",
-            "u_astra_15", "u_astra_19")
-    for k in need:
-        assert k in z, f"vectors npz missing key {k}"
-        assert z[k].shape == (1024,), f"{k} shape {z[k].shape} != (1024,)"
-        assert abs(float(np.linalg.norm(z[k])) - 1.0) < 1e-5, f"{k} not unit norm"
-    steer_vecs = {15: z["trig_orthj_15"].astype(np.float32),
-                  19: z["trig_orthj_19"].astype(np.float32)}
-    return steer_vecs, z["dw_orthj_19"].astype(np.float32)
 
 
 def run_task(vk, ALL, emb, w_final, tok, tasks_by_id, task_id, args, out_dir, steer_vecs, dw_orthj19):
@@ -633,7 +615,8 @@ def run_task(vk, ALL, emb, w_final, tok, tasks_by_id, task_id, args, out_dir, st
                                alpha=args.alpha, gate_thresh=args.gate_thresh,
                                gate_min_t=args.gate_min_t, gate_window=args.gate_window,
                                strategy=args.strategy, prompt_len=P,
-                               exit_mode=args.exit, exit_steps=args.exit_steps)
+                               exit_mode=args.exit, exit_steps=args.exit_steps,
+                               exit_recover_thresh=args.exit_recover_thresh)
     dec.bind()
     free1, _ = vk.free_mib()
     print(f"[decode] bind_ms={(time.perf_counter() - t0) * 1e3:.0f} alloc_ms={dec.alloc_ms:.0f} "
@@ -750,11 +733,11 @@ def run_task(vk, ALL, emb, w_final, tok, tasks_by_id, task_id, args, out_dir, st
     dec.close()
     n_new = len(gen_ids)
     gen_text = tok.decode(gen_ids, skip_special_tokens=True)
-    code = s3.extract_code(gen_text)
+    code = core_scoring.extract_code(gen_text)
     if not code:
         n_ok, n_tot, fail_reason = 0, len(row["public_test_cases"]), "no code extracted"
     else:
-        n_ok, n_tot, fail_reason = s3.run_io_tests(code, row["public_test_cases"])
+        n_ok, n_tot, fail_reason = core_scoring.run_io_tests(code, row["public_test_cases"])
     passed = n_ok == n_tot and n_tot > 0
     ended_by_eos = n_new > 0 and gen_ids[-1] == EOS_ID
     stopped_after_code = code_closed_step is not None
@@ -811,8 +794,7 @@ def run_task(vk, ALL, emb, w_final, tok, tasks_by_id, task_id, args, out_dir, st
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--strategy", choices=["none", "always", "gated", "p3"], default="gated",
-                    help="shared with the P100 step7 side: none = leaf always zero (gate still logged), ""always = P1 fixed injection from t=0, gated = P2 latch at t>=512, o19_win64 <= -3.1, p3 = gated + exit/re-arm (see --exit)")
+    core_strategy.add_shared_args(ap, exit_choices=("recover", "fixed"), include_rep8_thresh=False)
     ap.add_argument("--mode", choices=["raw", "qwen", "openai"], default="raw")
     ap.add_argument("--task-ids", default=None, help="comma-separated subset of the 22 focus tasks")
     ap.add_argument("--limit", type=int, default=None)
@@ -820,21 +802,13 @@ def main():
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--no-prefill", action="store_true",
                     help="reuse saved step3-prefill npz instead of re-running prefill")
-    ap.add_argument("--alpha", type=float, default=ALPHA_DEFAULT)
-    ap.add_argument("--gate-thresh", type=float, default=GATE_THRESH_DEFAULT)
-    ap.add_argument("--gate-min-t", type=int, default=GATE_MIN_T_DEFAULT)
-    ap.add_argument("--gate-window", type=int, default=GATE_WINDOW_DEFAULT)
-    ap.add_argument("--exit", choices=["recover", "fixed"], default="recover",
-                    help="p3 exit sub-strategy only (ignored by none/always/gated): recover = exit when o19_win64 >= -2.0; ""fixed = exit after --exit-steps steered steps. rep8 exit is NOT implemented on the 590 side (no rep8 tracking in the decode loop).")
-    ap.add_argument("--exit-steps", type=int, default=128,
-                    help="fixed-exit budget in steered steps (try 64 / 128 / 256 as separate runs)")
     args = ap.parse_args()
     if args.exit == "fixed" and args.exit_steps <= 0:
         raise ValueError("--exit-steps must be positive for --exit fixed")
     if args.strategy == "none" and args.alpha != 0.0:
         print("[note] none mode: alpha is ignored (leaf always zero)", flush=True)
     t_start = time.perf_counter()
-    focus_ids, focus_src = load_focus_tasks()
+    focus_ids, focus_src = core_tasks.load_focus_task_ids(BASE_DIR)
     print(f"[gated] focus tasks: {len(focus_ids)} from {focus_src}", flush=True)
     if args.task_ids:
         want = [t.strip() for t in args.task_ids.split(",") if t.strip()]
@@ -843,13 +817,13 @@ def main():
         focus_ids = want
     if args.limit is not None:
         focus_ids = focus_ids[: args.limit]
-    steer_vecs, dw_orthj19 = load_vectors(args.vectors)
+    steer_vecs, dw_orthj19 = core_vectors.load_gated_vectors(args.vectors)
     print(f"[vectors] {args.vectors} trig_orthj_15/19 + dw_orthj_19 loaded "
           f"(unit norms verified); steer delta norm = alpha = {args.alpha}", flush=True)
     out_dir = args.out_dir if args.out_dir else WORK / "gated-steer"
     out_dir.mkdir(parents=True, exist_ok=True)
     tok = AutoTokenizer.from_pretrained(str(MODEL_DIR))
-    tasks = {t["task_id"]: t for t in json.loads((BASE_DIR / "livecodebench" / "tasks-100.json").read_text(encoding="utf-8"))}
+    tasks = core_tasks.load_tasks100(BASE_DIR)
     vk = fm.GgmlVk()
     free0, total0 = vk.free_mib()
     print(f"[gated] vk {vk.device_desc} free_MiB={free0:.0f} total_MiB={total0:.0f} ggml={vk.ggml_version}", flush=True)
@@ -871,15 +845,12 @@ def main():
         results.append(summ)
     n_pass = sum(1 for r in results if r.get("pass"))
     n_trig = sum(1 for r in results if r.get("trigger_pos") is not None)
-    agg = {"strategy": args.strategy, "mode": args.mode, "alpha": args.alpha,
-           "gate_thresh": args.gate_thresh, "gate_min_t": args.gate_min_t,
-           "gate_window": args.gate_window, "vectors": str(args.vectors),
-           "tasks": [r["task"] for r in results], "n": len(results),
-           "n_pass": n_pass, "n_triggered": n_trig, "n_failed_or_skipped": n_fail,
-           "n_would_triggered": sum(1 for r in results if r.get("would_trigger_pos") is not None),
-           "n_episodes": sum(len(r.get("episodes", [])) for r in results),
-           "total_s": round(time.perf_counter() - t_start, 1), "results": results}
-    (out_dir / f"summary-{args.strategy}.json").write_text(json.dumps(agg, indent=2), encoding="utf-8")
+    agg = core_output.build_590_aggregate(
+        strategy=args.strategy, mode=args.mode, alpha=args.alpha,
+        gate_thresh=args.gate_thresh, gate_min_t=args.gate_min_t,
+        gate_window=args.gate_window, vectors=str(args.vectors),
+        results=results, total_s=time.perf_counter() - t_start)
+    core_output.write_json(out_dir / f"summary-{args.strategy}.json", agg)
     print(f"[gated] DONE strategy={args.strategy} n={len(results)} pass={n_pass} triggered={n_trig} "
           f"would_triggered={sum(1 for r in results if r.get('would_trigger_pos') is not None)} failed={n_fail} "
           f"total_s={time.perf_counter() - t_start:.1f}", flush=True)
