@@ -27,6 +27,6 @@
 
 ## Step 2 golden gate
 
-- 部分通过：`--no-prefill` 版（仅解码）全部数值与新位置一致；完整 gate（含 prefill 计算）因 590 prefill-bind OOM（堆碎片）三次失败，待主机重启后重跑——不要声称已全绿。
+- 全绿：完整 gate（含 prefill 计算）在 590 空闲后重跑三次全部通过（2026-11-27 11:27-11:34），数值与搬迁前一致：top1_agree 1.0、0 flips、logits_maxabs_max 1.101e-04、257 token、3/3 PASS、EOS（此前 `--no-prefill` 仅解码版通过的结论不变）。之前三次 prefill-bind OOM 是因为当时另一路的 llama.cpp server（10:09-11:13 跑数学 30 题）正占着 590 显存，不是搬家造成的，也不是堆碎片；教训：590 上不要同时跑两个整图。
 
 HEAD: cf1c6c6
