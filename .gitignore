@@ -1,0 +1,23 @@
+# local config (copy config.example.py -> config.py and fill in your paths)
+config.py
+
+# run outputs (never committed)
+*.npz
+*.txt
+*.json
+*.log
+runs/
+__pycache__/
+*.pyc
+
+# binaries / large files / backups
+*.dll
+*.exe
+*.bin
+*.gguf
+*.safetensors
+*.bak
+*.orig
+*~
+*-pre-fix.*
+.venv/
