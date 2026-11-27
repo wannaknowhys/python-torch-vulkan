@@ -1,0 +1,164 @@
+"""Backend interface (Step 5, DESIGN.md section 2(i) + REFACTOR-PLAN section 3.3).
+
+A backend is a dumb driver: it loads the model, runs one prefill, runs one
+decode step at a time, reads back hidden states, and applies a steering delta
+that the job hands it. It never imports core and never decides anything:
+the gate / strategy state machine lives in core.strategy and the run loop
+lives in the job (jobs/run_gated.py via core.forward). The job is the only
+place that imports both core and backends.
+
+Only numpy crosses the boundary: prefill / decode_step return numpy arrays,
+set_steer takes a numpy array (or None). No torch tensor / ggml graph object
+leaves a backend.
+
+Lifecycle (job order matters on the 590 -- see VulkanBackend):
+    load(model_dir)          # device open + weights (host RAM for vulkan)
+    prefill(prompt_ids)      # resident prefill, BEFORE prepare() on vulkan:
+                             # the resident graph and the decode graph each
+                             # hold a full copy of the weights, so they must
+                             # never be alive at the same time on the 590.
+    prepare(tmax)            # bind the decode graph (vulkan); no-op on torch
+    decode_step(tok, pos)    # one step; the job drives feed + generation
+    reset()                  # clear caches between tasks (arena worker reuse)
+    close()                  # free device state
+
+Chunked prefill is NOT a backend method: the mechanism lives in
+core.forward (it steps the prompt through decode_step in chunks) and the
+job decides the chunk size. A backend only needs decode_step for that.
+
+Gate-input convention (the two backends genuinely differ, preserved here):
+  * vulkan: gate_h19 is the STEERED L19 residual (the sampled pointer sits
+    after the steer ADD node, exactly as step3-gated-decode-vk.py did).
+    Pre-trigger the leaf is zero so the gate sees clean values; post-trigger
+    the value carries the +alpha*(v_orthj19 . dw_orthj19) ~= +0.18 offset
+    noted in that file.
+  * torch: gate_h19 is the UNSTEERED L19 residual (the hook reads it before
+    applying the delta, exactly as step7's StateTriggeredSteerer did).
+The job feeds gate_h19 to core.strategy.SteeringStrategy.observe as-is.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+STEER_LAYERS_DEFAULT = (15, 19)
+GATE_LAYER_DEFAULT = 19
+SAMPLED_LAYERS_DEFAULT = (3, 7, 11, 15, 19, 23)
+
+
+@dataclass
+class PrefillResult:
+    """One full-prompt forward: logits + sampled hidden per layer.
+
+    `logits` is the full (P, V) float32 reference -- present for the
+    resident prefill (and the saved-npz path, which the job builds). It is
+    None for the chunked-prefill path, where materialising (P, V) would
+    cost ~2.8 GB at P=2789 for a reference that is the feed itself: there
+    `logits_last` (the last position's logits, which start generation)
+    and the per-position `sampled` are what the job needs.
+    """
+
+    logits: np.ndarray | None  # (P, V) float32, or None (chunked path)
+    sampled: dict[int, np.ndarray]  # layer -> (P, H) float32
+    logits_last: np.ndarray  # (V,) float32, last prompt position
+    cache_warm: bool = False  # True only if the decode cache is already warm
+    # (chunked-prefill path: the prompt was stepped through decode_step,
+    # so the job must NOT replay the feed -- see core.forward).
+
+
+@dataclass
+class StepResult:
+    """One decode step: logits + sampled hidden + the gate input."""
+
+    logits: np.ndarray  # (V,) float32, logits AFTER feeding (tok_id, pos)
+    sampled: dict[int, np.ndarray]  # layer -> (H,) float32, POST-steer
+    gate_h19: np.ndarray | None = None  # (H,) float32, backend gate input
+    # (vulkan: steered h19; torch: unsteered h19 -- see module docstring).
+
+
+class Backend(ABC):
+    """Minimal per-device driver (REFACTOR-PLAN section 3.3)."""
+
+    name: str = "?"
+    sampled_layers: tuple[int, ...] = SAMPLED_LAYERS_DEFAULT
+    steer_layers: tuple[int, ...] = STEER_LAYERS_DEFAULT
+    gate_layer: int = GATE_LAYER_DEFAULT
+    hidden_size: int = 1024
+    vocab_size: int = 248320
+
+    @abstractmethod
+    def load(self, model_dir: Path | str, config: Any = None) -> None:
+        """Open the device and load weights. No graph is bound yet."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def prepare(self, tmax: int) -> None:
+        """Bind the decode graph for sequences up to tmax positions.
+
+        Backends with no fixed-size graph (torch) implement this as a
+        no-op and say so; the cache grows dynamically there.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def prefill(self, prompt_ids: list[int]) -> PrefillResult:
+        """One full-prompt forward; returns logits + sampled per layer."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def decode_step(self, tok_id: int, pos: int) -> StepResult:
+        """Feed one token at absolute position pos; returns logits + sampled.
+
+        The backend writes back whatever cache/state the next step needs
+        before returning (vulkan: K/V + GDN state; torch: past_key_values).
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def set_steer(self, layer: int, vec_or_zero: np.ndarray | None) -> None:
+        """Set the steering delta ADDED at `layer` (last position only).
+
+        `vec_or_zero` is the already-scaled delta (alpha * v_orthj) as a
+        float32 (H,) array; None (or a zero vector) means steering off at
+        that layer. Torch backends apply it in a hook; the ggml backend
+        tensor_sets its steer leaf.
+        """
+        raise NotImplementedError
+
+    def set_steer_all(self, deltas: dict[int, np.ndarray | None]) -> None:
+        """Set the steering delta for every steered layer at once."""
+        for layer in self.steer_layers:
+            self.set_steer(layer, deltas.get(layer))
+
+    @abstractmethod
+    def reset(self) -> None:
+        """Clear per-task state (caches, conv state, steer leaves) so the
+        next task can reuse the loaded model and bound graph."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def unprepare(self) -> None:
+        """Free the decode graph bound by prepare(), keeping the loaded
+        model so the next task can prefill + prepare again.
+
+        The one-off job calls this after each task (the vulkan resident
+        graph and the decode graph each hold a full copy of the weights,
+        so the resident prefill of the next task cannot run while a decode
+        graph is bound). The arena worker does NOT call this between
+        tasks -- it prepares once at max tmax and reuses the graph via
+        reset(). Torch backends implement this as a no-op."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def close(self) -> None:
+        """Free device state (buffers, contexts, hooks, model)."""
+        raise NotImplementedError
+
+    def free_mib(self) -> tuple[float, float]:
+        """(free, total) device memory in MiB, if the backend can report it."""
+        raise NotImplementedError(f"{self.name} does not report device memory")
