@@ -100,10 +100,22 @@ class Backend(ABC):
     def prepare(self, tmax: int) -> None:
         """Bind the decode graph for sequences up to tmax positions.
 
+        Idempotent and monotonic: calling prepare() again with a tmax no
+        larger than the bound one is a no-op (the arena worker prepares
+        once at max tmax and reuses the graph); a larger tmax rebinds.
         Backends with no fixed-size graph (torch) implement this as a
         no-op and say so; the cache grows dynamically there.
         """
         raise NotImplementedError
+
+    @property
+    def prepared_tmax(self) -> int | None:
+        """Tmax of the currently bound decode graph, or None.
+
+        The forward framework skips prepare() when this is already >=
+        the needed tmax (arena reuse). Torch backends return None (no
+        bound graph; prepare() is a no-op there)."""
+        return None
 
     @abstractmethod
     def prefill(self, prompt_ids: list[int]) -> PrefillResult:

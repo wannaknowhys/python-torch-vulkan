@@ -432,6 +432,10 @@ class VulkanBackend(Backend):
         print(f"[vulkan] {self._vk.device_desc} free_MiB={self._vk.free_mib()[0]:.0f} "
               f"ggml={self._vk.ggml_version} text_params={text_params}", flush=True)
 
+    @property
+    def prepared_tmax(self) -> int | None:
+        return self._tmax if self._dec is not None else None
+
     def prefill(self, prompt_ids: list[int]) -> PrefillResult:
         """Resident full-prompt forward (fm.ResidentFullModel).
 
@@ -462,8 +466,13 @@ class VulkanBackend(Backend):
                              logits_last=np.ascontiguousarray(logits[-1]))
 
     def prepare(self, tmax: int) -> None:
+        if self._dec is not None and int(tmax) <= self._tmax:
+            # Arena reuse: already bound at a sufficient tmax.
+            return
         if self._dec is not None:
-            raise RuntimeError("prepare() called twice; close() first")
+            # Larger tmax needed: rebind (close + rebuild).
+            self._dec.close()
+            self._dec = None
         t0 = time.perf_counter()
         self._dec = DecodeModel(self._vk, self._ALL, self._emb, self._w_final,
                                 int(tmax), steer_layers=self.steer_layers)
