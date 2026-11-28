@@ -64,7 +64,6 @@ class Worker:
         self.dw_orthj19: np.ndarray | None = None
         self.vecs_full: dict[str, Any] | None = None
         self.u_astra: dict[int, np.ndarray] | None = None
-        self.s4: Any = None
         self._tasks100: dict[str, dict[str, Any]] | None = None
         self._conn = None
 
@@ -92,8 +91,6 @@ class Worker:
             self.dw_orthj19 = to_np(self.vecs_full["dw_orthj"][19])
             self.u_astra = {15: to_np(self.vecs_full["astra_dir"][15]),
                             19: to_np(self.vecs_full["astra_dir"][19])}
-            self.s4 = run_gated._load_module(
-                "step4_lc", REPO / "step4-leetcode-rollout.py")
             print(f"[worker {self.worker_id}] vectors built from "
                   f"{self.job_cfg.RAW30_DIR}", flush=True)
         self.backend = get_backend(self.backend_name, self.backend_dir)
@@ -184,7 +181,7 @@ class Worker:
         out_dir.mkdir(parents=True, exist_ok=True)
         summ = run_gated.run_one_task(
             self.backend, self.tok, row, task_id, prompt_ids, args, out_dir,
-            self.steer_vecs, self.dw_orthj19, self.job_cfg, s4=self.s4,
+            self.steer_vecs, self.dw_orthj19, self.job_cfg,
             vecs_full=self.vecs_full, u_astra=self.u_astra)
         if summ.get("status") != "done":
             # Validation fail / error: the queue records it as failed (the
