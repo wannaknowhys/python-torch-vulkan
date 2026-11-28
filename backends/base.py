@@ -147,6 +147,21 @@ class Backend(ABC):
         for layer in self.steer_layers:
             self.set_steer(layer, deltas.get(layer))
 
+    def set_patch(self, layer: int, state: np.ndarray | None,
+                  mask: np.ndarray | None = None) -> None:
+        """Set a one-step residual REPLACEMENT at `layer` (last position only).
+
+        `state` is the replacement residual as a float32 (H,) array; None
+        means patch off at that layer. When `mask` (bool (H,)) is given,
+        only the masked coordinates are replaced (the rest keep the
+        backend's own residual) -- the top-k neuron patch. The patch takes
+        precedence over the steering delta at the same layer (replace wins
+        over add); the gate input is still the pre-patch residual.
+        Backends that cannot replace a residual (ggml) raise
+        NotImplementedError; the patch job runs on torch only.
+        """
+        raise NotImplementedError(f"{self.name} does not support set_patch")
+
     @abstractmethod
     def reset(self) -> None:
         """Clear per-task state (caches, conv state, steer leaves) so the

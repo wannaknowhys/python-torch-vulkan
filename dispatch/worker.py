@@ -148,6 +148,34 @@ class Worker:
     def run_task_row(self, task_row: dict[str, Any]) -> str:
         """Run one claimed queue row; returns the result path."""
         run = json.loads(task_row["run_json"] or "{}")
+        if run.get("job") == "sample":
+            # Sampling survey (Step 1b): the sample job owns its own path
+            # (args, prompts, outputs). This branch is transitional -- Step 6
+            # Phase 1 (IoC) replaces it with a proper job interface; the
+            # gated path below is untouched.
+            import jobs.sample as sample_job  # noqa: E402
+            return sample_job.run_task_row(self, task_row)
+        if run.get("job") == "patch":
+            # Activation patching (Step 5): the patch job owns its own path
+            # (args, prompts, outputs). This branch is transitional -- Step 6
+            # Phase 1 (IoC) replaces it with a proper job interface; the
+            # gated path below is untouched.
+            import jobs.patch as patch_job  # noqa: E402
+            return patch_job.run_task_row(self, task_row)
+        if run.get("job") == "randprompt":
+            # Random-prompt DMD screen: the randprompt job owns its own
+            # path (args, prompts, outputs). Transitional -- Step 6
+            # Phase 1 (IoC) replaces it with a proper job interface; the
+            # gated path below is untouched.
+            import jobs.randprompt as randprompt_job  # noqa: E402
+            return randprompt_job.run_task_row(self, task_row)
+        if run.get("job") == "capture":
+            # Residual capture (Step 2): the capture job owns its own path
+            # (args, prompts, outputs). This branch is transitional -- Step 6
+            # Phase 1 (IoC) replaces it with a proper job interface; the
+            # gated path below is untouched.
+            import jobs.capture as capture_job  # noqa: E402
+            return capture_job.run_task_row(self, task_row)
         task_id = task_row["task_id"]
         args = self._args_for(run)
         args.task = task_id

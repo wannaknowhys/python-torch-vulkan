@@ -83,6 +83,7 @@ class TorchBackend(Backend):
         self._cap: dict[int, np.ndarray] = {}
         self._gate_h19: np.ndarray | None = None
         self._deltas: dict[int, torch.Tensor | None] = {}
+        self._patches: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
         self._cache: Any = None
 
     # -- hooks --------------------------------------------------------------
@@ -96,14 +97,28 @@ class TorchBackend(Backend):
                 self._gate_h19 = (
                     tensor[0, -1, :].detach().float().cpu().numpy().copy()
                 )
-            delta = self._deltas.get(layer_idx)
-            if delta is not None and layer_idx in self.steer_layers:
-                # Steer the last position only (prefill: last prompt
-                # position; decode: the single position) -- step7 rule.
+            patch = self._patches.get(layer_idx)
+            if patch is not None:
+                # Patch: REPLACE the last-position residual (replace wins
+                # over the steering delta). Masked: only masked coords.
+                patch_state, patch_mask = patch
                 new_tensor = tensor.clone()
-                new_tensor[:, -1, :] = new_tensor[:, -1, :] + delta
+                if patch_mask is not None:
+                    new_tensor[:, -1, :] = torch.where(
+                        patch_mask, patch_state, new_tensor[:, -1, :])
+                else:
+                    new_tensor[:, -1, :] = patch_state
                 out = (new_tensor,) + out[1:] if is_tup else new_tensor
                 tensor = new_tensor
+            else:
+                delta = self._deltas.get(layer_idx)
+                if delta is not None and layer_idx in self.steer_layers:
+                    # Steer the last position only (prefill: last prompt
+                    # position; decode: the single position) -- step7 rule.
+                    new_tensor = tensor.clone()
+                    new_tensor[:, -1, :] = new_tensor[:, -1, :] + delta
+                    out = (new_tensor,) + out[1:] if is_tup else new_tensor
+                    tensor = new_tensor
             # Sampled: POST-steer (step7's sample hook ran after
             # observe_and_maybe_steer returned).
             if tensor.shape[1] == 1:
@@ -193,9 +208,43 @@ class TorchBackend(Backend):
             .to(device=self.device, dtype=self.torch_dtype)
         )
 
+    def set_patch(self, layer: int, state: np.ndarray | None,
+                  mask: np.ndarray | None = None) -> None:
+        """Set a one-step residual REPLACEMENT at `layer` (last position only).
+
+        `state` is the replacement residual as a float32 (H,) array; None
+        clears the patch at that layer. When `mask` (bool (H,)) is given,
+        only the masked coordinates are replaced (top-k neuron patch).
+        Only sampled layers carry a hook, so only they can be patched.
+        The runner sets this for exactly one decode_step and clears it
+        right after; reset() also clears it, so a patch never leaks
+        across tasks.
+        """
+        if layer not in self.sampled_layers:
+            raise ValueError(
+                f'layer {layer} is not a sampled layer {self.sampled_layers}')
+        if state is None:
+            self._patches.pop(layer, None)
+            return
+        st = np.ascontiguousarray(state, dtype=np.float32)
+        if st.shape != (self.hidden_size,):
+            raise ValueError(
+                f'patch state shape {st.shape} != ({self.hidden_size},)')
+        st_t = torch.from_numpy(st).to(device=self.device,
+                                        dtype=self.torch_dtype)
+        mask_t = None
+        if mask is not None:
+            m = np.ascontiguousarray(mask, dtype=bool)
+            if m.shape != (self.hidden_size,):
+                raise ValueError(
+                    f'patch mask shape {m.shape} != ({self.hidden_size},)')
+            mask_t = torch.from_numpy(m).to(device=self.device)
+        self._patches[layer] = (st_t, mask_t)
+
     def reset(self) -> None:
         self._cache = None
         self._deltas = {}
+        self._patches = {}
         self._cap = {}
         self._gate_h19 = None
 
