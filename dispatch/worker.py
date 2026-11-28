@@ -1,20 +1,32 @@
-"""Dispatch worker (Step 5h, DESIGN.md section 2(i) / section 3.6).
+"""Generic dispatch worker (Step 6 Phase 3, T1 IoC).
 
-One worker process per device. The worker IS the arena holder: it loads
-the model once, prepares the decode graph once at max Tmax, and reuses
-the backend + buffer across tasks (reset() between tasks, no unprepare).
-It pulls task rows from the queue (dispatch.queue.claim), runs each
-through the gated job's run_one_task, and records done/failed.
+One worker per device; a child of the supervisor (dispatch/run.py). It
+holds ONE backend (the arena: model loaded once, decode graph prepared
+once at start, reset-only between tasks) and runs the tasks the supervisor
+assigns it over a localhost TCP socket (JSON lines).
 
-Chunked prefill only: the resident prefill would need a second copy of
-the weights next to the held decode graph, so the worker always steps
-the prompt through decode_step (--prefill-chunk, default 512 from
-jobs/gated/config.py). The resident path stays available to the one-off
-job (jobs/run_gated.py), which frees the graph between tasks.
+The worker is generic: it never imports a job package (guard rule 3).
+Each job implements the JobRunner protocol (dispatch/job_runner.py) in
+its own runner module; the worker loads the runners by dotted path
+(--job-runner, default: all five jobs), asks each runner to prepare its
+per-worker context (tokenizer, vectors, job config -- the runner's own
+dataclass, e.g. GatedJobContext), and passes that context through
+unchanged. The only thing the worker reads off a context is the generic
+``ctx.job_cfg`` (every runner's context carries its job config): it needs
+``job_cfg.MODEL_DIR`` to load the backend and passes the config through
+to ``backend.load``. Job-specific fields (the gated steering vectors and
+their companions) never appear here (design Tweak 1).
 
-The worker never learns what a parameter or a task means: it applies
-the run dict to the job's args namespace (run_gated._apply_run_dict)
-and runs the task id it was given. All job semantics live in the job.
+Run from the backend repo (the supervisor spawns it this way; it also
+works by hand against a running supervisor):
+
+    python -m dispatch.worker --worker-id vulkan-1 --backend vulkan --pool pool-590
+    python -m dispatch.worker --worker-id cuda-1 --backend cuda --pool pool-cuda-cpu
+
+The worker exits when the supervisor closes the connection (shutdown) or
+the socket breaks; the supervisor requeues its in-flight row and
+restarts it. It never exits on an empty queue -- the supervisor owns the
+queue, so the worker waits for more work.
 """
 
 from __future__ import annotations
@@ -22,221 +34,320 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-# Repos (the worker lives in python-torch-vulkan, next to the research repo).
+from dispatch.job_runner import JobRunner, load_runner, parse_runner_specs  # noqa: E402
+
 BACKEND_DIR = Path(__file__).resolve().parents[1]
-REPO = BACKEND_DIR.parent / "llm-info-geometry"
-sys.path.insert(0, str(REPO))
-sys.path.insert(0, str(BACKEND_DIR))
 
-from core import tasks as core_tasks  # noqa: E402
-from core import vectors as core_vectors  # noqa: E402
-
-import jobs.run_gated as run_gated  # noqa: E402
-import numpy as np  # noqa: E402
-from transformers import AutoTokenizer  # noqa: E402
-
-from dispatch import queue as dispatch_queue  # noqa: E402
+DEFAULT_RUNNERS = (
+    "gated=jobs.gated.runner:GatedRunner",
+    "sample=jobs.sample_runner:SampleRunner",
+    "patch=jobs.patch_runner:PatchRunner",
+    "randprompt=jobs.randprompt_runner:RandpromptRunner",
+    "capture=jobs.capture_runner:CaptureRunner",
+)
 
 
 class Worker:
-    """Arena holder for one backend."""
+    """One backend, one arena, driven by the supervisor over IPC."""
 
-    def __init__(self, *, backend_name: str, worker_id: str,
-                 tmax: int = 2816, chunk_size: int = 512,
-                 db_path: Path | str = dispatch_queue.DEFAULT_DB,
-                 max_buffer_mib: int = 4095):
+    def __init__(
+        self,
+        *,
+        backend_name: str,
+        worker_id: str,
+        pool: str = "default",
+        runners: dict[str, JobRunner],
+        tmax: int = 2816,
+        chunk_size: int = 512,
+        max_buffer_mib: int = 4095,
+        supervisor_host: str = "127.0.0.1",
+        supervisor_port: int = 8765,
+    ) -> None:
         self.backend_name = backend_name
         self.worker_id = worker_id
-        self.tmax = int(tmax)
-        self.chunk_size = int(chunk_size)
-        self.db_path = Path(db_path)
-        self.max_buffer_mib = int(max_buffer_mib)
-        self.job_cfg = run_gated.load_job_config()
-        self.backend_dir = Path(self.job_cfg.BACKEND_DIR)
-        self.tok: Any = None
+        self.pool = pool
+        self._runners = dict(runners)
+        self.tmax = tmax
+        self.chunk_size = chunk_size
+        self.max_buffer_mib = max_buffer_mib
+        self.supervisor_host = supervisor_host
+        self.supervisor_port = supervisor_port
         self.backend: Any = None
-        self.steer_vecs: dict[int, np.ndarray] = {}
-        self.dw_orthj19: np.ndarray | None = None
-        self.vecs_full: dict[str, Any] | None = None
-        self.u_astra: dict[int, np.ndarray] | None = None
-        self._tasks100: dict[str, dict[str, Any]] | None = None
-        self._conn = None
+        self._ctxs: dict[str, Any] = {}
+        self._sock: socket.socket | None = None
+        self._f: Any = None
 
-    # -- arena --------------------------------------------------------------
+    # -- lifecycle ----------------------------------------------------------
+
     def start(self) -> None:
-        """Load the model + vectors once; bind the decode graph once."""
+        """Load the backend (arena) + prepare the default runner, then connect."""
         if self.backend_name == "vulkan":
-            # Size the ggml Vulkan buffer pool before the backend loads.
             os.environ["GGML_VK_FORCE_MAX_BUFFER_SIZE"] = str(
-                self.max_buffer_mib * 1024 * 1024)
-        self.tok = AutoTokenizer.from_pretrained(str(self.job_cfg.MODEL_DIR))
+                self.max_buffer_mib * 1024 * 1024
+            )
+        default_name = "gated" if "gated" in self._runners else next(iter(self._runners))
+        default_ctx = self._ctx_for(default_name, self._runners[default_name])
+        job_cfg = default_ctx.job_cfg  # generic: every runner ctx carries it
+        # Lazy: keeps `import dispatch.worker` importable from any cwd (the
+        # package __init__ re-exports Worker; backends/ needs BACKEND_DIR).
         from backends import get_backend  # noqa: E402
-        if self.backend_name == "vulkan":
-            vectors_path = Path(self.job_cfg.VECTORS_DEFAULT)
-            self.steer_vecs, self.dw_orthj19 = core_vectors.load_gated_vectors(
-                vectors_path)
-            print(f"[worker {self.worker_id}] vectors {vectors_path}", flush=True)
-        else:
-            self.vecs_full = core_vectors.build_steering_vectors(
-                self.job_cfg.MODEL_DIR, self.job_cfg.ASTRA_NPZ,
-                self.job_cfg.JLENS_08B, self.job_cfg.RAW30_DIR, j_top_k=128)
-            to_np = lambda v: np.asarray(v, dtype=np.float32)  # noqa: E731
-            self.steer_vecs = {15: to_np(self.vecs_full["trig_orthj"][15]),
-                               19: to_np(self.vecs_full["trig_orthj"][19])}
-            self.dw_orthj19 = to_np(self.vecs_full["dw_orthj"][19])
-            self.u_astra = {15: to_np(self.vecs_full["astra_dir"][15]),
-                            19: to_np(self.vecs_full["astra_dir"][19])}
-            print(f"[worker {self.worker_id}] vectors built from "
-                  f"{self.job_cfg.RAW30_DIR}", flush=True)
-        self.backend = get_backend(self.backend_name, self.backend_dir)
-        self.backend.load(self.job_cfg.MODEL_DIR, config=self.job_cfg)
-        # Bind the decode graph once at max Tmax (the arena). The runner
-        # skips prepare() when prepared_tmax already covers the task.
+        self.backend = get_backend(self.backend_name, BACKEND_DIR)
+        self.backend.load(job_cfg.MODEL_DIR, config=job_cfg)
         self.backend.prepare(self.tmax)
-        print(f"[worker {self.worker_id}] backend={self.backend_name} "
-              f"prepared tmax={self.tmax} (prepared_tmax="
-              f"{self.backend.prepared_tmax})", flush=True)
-        self._conn = dispatch_queue.connect(self.db_path)
+        print(
+            f"[worker {self.worker_id}] backend={self.backend_name} "
+            f"prepared tmax={self.tmax} (prepared_tmax="
+            f"{self.backend.prepared_tmax})",
+            flush=True,
+        )
+        self._connect()
 
     def close(self) -> None:
+        if self._f is not None:
+            try:
+                self._f.close()
+            except OSError:
+                pass
+            self._f = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
         if self.backend is not None:
             self.backend.close()
             self.backend = None
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
 
-    # -- one task -------------------------------------------------------------
-    def _args_for(self, run: dict[str, Any]) -> argparse.Namespace:
-        args = run_gated.build_parser().parse_args([])
-        run_gated._apply_run_dict(args, run)
+    # -- supervisor IPC -----------------------------------------------------
+
+    def _connect(self) -> None:
+        self._sock = socket.create_connection(
+            (self.supervisor_host, self.supervisor_port), timeout=30
+        )
+        self._f = self._sock.makefile("rwb")
+        self._send({
+            "type": "hello",
+            "worker_id": self.worker_id,
+            "backend": self.backend_name,
+            "pool": self.pool,
+            "ctx_max": self.tmax,
+        })
+        msg = self._recv()
+        if msg is None or msg.get("type") != "welcome":
+            raise RuntimeError(
+                f"supervisor did not welcome {self.worker_id}: {msg!r}"
+            )
+        print(
+            f"[worker {self.worker_id}] connected to supervisor "
+            f"{self.supervisor_host}:{self.supervisor_port}",
+            flush=True,
+        )
+
+    def _send(self, msg: dict[str, Any]) -> None:
+        assert self._f is not None
+        self._f.write((json.dumps(msg) + "\n").encode("utf-8"))
+        self._f.flush()
+
+    def _recv(self) -> dict[str, Any] | None:
+        assert self._f is not None
+        line = self._f.readline()
+        if not line:
+            return None
+        return json.loads(line.decode("utf-8"))
+
+    # -- one task -----------------------------------------------------------
+
+    def _ctx_for(self, job: str, runner: JobRunner) -> Any:
+        """The runner's prepared context (lazy; the default is eager in start())."""
+        if job not in self._ctxs:
+            print(f"[worker {self.worker_id}] preparing runner {job!r} ...", flush=True)
+            self._ctxs[job] = runner.prepare(self.backend_name, BACKEND_DIR)
+        return self._ctxs[job]
+
+    def run_task_row(self, row: dict[str, Any]) -> str:
+        """Run one supervisor-assigned row; returns the result path."""
+        run = row["run"]
+        job = str(run.get("job", "gated"))
+        runner = self._runners.get(job)
+        if runner is None:
+            raise RuntimeError(
+                f"unknown job {job!r} for row {row['id']} (no runner "
+                f"registered; registered: {sorted(self._runners)})"
+            )
+        task_id = row["task_id"]
+        ctx = self._ctx_for(job, runner)
+        args = runner.build_args(run)
         # The worker always runs on its own backend. The run's "backend"
         # is only a queue hint (backend_hint / claim preference), not an
         # instruction: a row stolen by another backend's worker must run
         # on THAT worker's backend, or the gate conventions and output
         # writer would mismatch the backend the worker actually holds.
         args.device = self.backend_name
-        # Provenance for the per-task summary (the job's main sets this
-        # after loading vectors; the worker loads them in start()).
-        args.vectors = str(self.job_cfg.VECTORS_DEFAULT)
-        # Worker rule: chunked prefill only (see module docstring).
+        args.task = task_id
+        # Worker rule: chunked prefill only (no saved-prefill reuse).
         args.no_prefill = False
         args.prefill_chunk = int(run.get("prefill_chunk", self.chunk_size))
-        return args
+        row_data, prompt_ids = runner.load_row(ctx, args, task_id)
+        _summary, result_path = runner.run(
+            ctx, self.backend, row_data, task_id, prompt_ids, args
+        )
+        return str(result_path)
 
-    def _row_for(self, args: argparse.Namespace,
-                 task_id: str) -> tuple[dict[str, Any], list[int]]:
-        """Task record + prompt ids, same branching as the job's main."""
-        if args.device == "vulkan":
-            if self._tasks100 is None:
-                self._tasks100 = core_tasks.load_tasks100(REPO)
-            row = self._tasks100[task_id]
-            return row, run_gated.build_prompts(self.tok, row)[args.mode]
-        selected = core_tasks.select_tasks(args.suite, None, task_id, REPO)
-        row = selected[0]
-        return row, [int(x) for x in
-                     self.tok(row["prompt"], return_tensors=None)["input_ids"]]
+    # -- main loop ----------------------------------------------------------
 
-    def run_task_row(self, task_row: dict[str, Any]) -> str:
-        """Run one claimed queue row; returns the result path."""
-        run = json.loads(task_row["run_json"] or "{}")
-        if run.get("job") == "sample":
-            # Sampling survey (Step 1b): the sample job owns its own path
-            # (args, prompts, outputs). This branch is transitional -- Step 6
-            # Phase 1 (IoC) replaces it with a proper job interface; the
-            # gated path below is untouched.
-            import jobs.sample as sample_job  # noqa: E402
-            return sample_job.run_task_row(self, task_row)
-        if run.get("job") == "patch":
-            # Activation patching (Step 5): the patch job owns its own path
-            # (args, prompts, outputs). This branch is transitional -- Step 6
-            # Phase 1 (IoC) replaces it with a proper job interface; the
-            # gated path below is untouched.
-            import jobs.patch as patch_job  # noqa: E402
-            return patch_job.run_task_row(self, task_row)
-        if run.get("job") == "randprompt":
-            # Random-prompt DMD screen: the randprompt job owns its own
-            # path (args, prompts, outputs). Transitional -- Step 6
-            # Phase 1 (IoC) replaces it with a proper job interface; the
-            # gated path below is untouched.
-            import jobs.randprompt as randprompt_job  # noqa: E402
-            return randprompt_job.run_task_row(self, task_row)
-        if run.get("job") == "capture":
-            # Residual capture (Step 2): the capture job owns its own path
-            # (args, prompts, outputs). This branch is transitional -- Step 6
-            # Phase 1 (IoC) replaces it with a proper job interface; the
-            # gated path below is untouched.
-            import jobs.capture as capture_job  # noqa: E402
-            return capture_job.run_task_row(self, task_row)
-        task_id = task_row["task_id"]
-        args = self._args_for(run)
-        args.task = task_id
-        row, prompt_ids = self._row_for(args, task_id)
-        out_dir = run_gated.resolve_out_dir(args, self.backend_dir, [task_id])
-        out_dir.mkdir(parents=True, exist_ok=True)
-        summ = run_gated.run_one_task(
-            self.backend, self.tok, row, task_id, prompt_ids, args, out_dir,
-            self.steer_vecs, self.dw_orthj19, self.job_cfg,
-            vecs_full=self.vecs_full, u_astra=self.u_astra)
-        if summ.get("status") != "done":
-            # Validation fail / error: the queue records it as failed (the
-            # per-task validation json on disk keeps the evidence).
-            raise RuntimeError(
-                f"task {task_id} ended with status {summ.get('status')}: "
-                f"{summ.get('error', summ.get('fail_reason', ''))}")
-        if args.device == "vulkan":
-            # run_one_task wrote the per-task summary itself.
-            return str(out_dir / f"{args.strategy}-{task_id}-summary.json")
-        # cuda/cpu: the job's main loop owns the run summary.json; the
-        # worker appends this task's row itself (same fields, same tag).
-        from core import output as core_output  # noqa: E402
-        tag = core_output.step7_tag(
-            run_gated.CUDA_MODE, args.alpha, args.strategy,
-            args.exit, args.exit_steps, 2.0, False)
-        summary_path = out_dir / "summary.json"
-        rows = core_output.read_summary_rows(summary_path)
-        if summ.get("status") == "done":
-            rows.append(summ.pop("step7_row"))
-            core_output.write_step7_summary(summary_path, tag,
-                                            args.strategy, rows)
-        return str(summary_path)
-
-    # -- main loop ------------------------------------------------------------
-    def serve(self, *, once: bool = False, max_tasks: int | None = None) -> int:
-        """Pull + run until the queue is empty (or once / max_tasks)."""
+    def serve(self) -> int:
+        """Ask for work until the supervisor closes the connection."""
         n_done = 0
         n_failed = 0
         while True:
-            if max_tasks is not None and n_done + n_failed >= max_tasks:
-                break
-            task_row = dispatch_queue.claim(self._conn, self.worker_id,
-                                            self.backend_name)
-            if task_row is None:
-                print(f"[worker {self.worker_id}] queue empty", flush=True)
-                break
-            t0 = time.perf_counter()
-            print(f"[worker {self.worker_id}] claimed row {task_row['id']} "
-                  f"task={task_row['task_id']} strategy={task_row['strategy']} "
-                  f"backend_hint={task_row['backend_hint']}", flush=True)
             try:
-                result_path = self.run_task_row(task_row)
-                dispatch_queue.mark_done(self._conn, task_row["id"], result_path)
-                n_done += 1
-                print(f"[worker {self.worker_id}] done row {task_row['id']} "
-                      f"-> {result_path} ({time.perf_counter() - t0:.1f}s)",
-                      flush=True)
-            except Exception as exc:  # noqa: BLE001 - record and continue
-                dispatch_queue.mark_failed(self._conn, task_row["id"], repr(exc))
-                n_failed += 1
-                print(f"[worker {self.worker_id}] FAILED row {task_row['id']}: "
-                      f"{exc!r}", flush=True)
-            if once:
+                self._send({"type": "ready"})
+                msg = self._recv()
+            except (OSError, ValueError):
+                print(
+                    f"[worker {self.worker_id}] supervisor connection lost; exiting",
+                    flush=True,
+                )
                 break
-        print(f"[worker {self.worker_id}] served done={n_done} failed={n_failed}",
-              flush=True)
+            if msg is None:
+                print(
+                    f"[worker {self.worker_id}] supervisor closed the "
+                    f"connection; exiting",
+                    flush=True,
+                )
+                break
+            if msg.get("type") == "wait":
+                time.sleep(1.0)
+                continue
+            if msg.get("type") == "shutdown":
+                print(
+                    f"[worker {self.worker_id}] supervisor asked to shut "
+                    f"down; exiting",
+                    flush=True,
+                )
+                break
+            if msg.get("type") != "task":
+                print(
+                    f"[worker {self.worker_id}] unexpected message "
+                    f"{msg.get('type')!r}; ignoring",
+                    flush=True,
+                )
+                continue
+            row = msg["row"]
+            t0 = time.perf_counter()
+            print(
+                f"[worker {self.worker_id}] claimed row {row['id']} "
+                f"task={row['task_id']} strategy={row['strategy']} "
+                f"backend_hint={row['backend_hint']}",
+                flush=True,
+            )
+            try:
+                result_path = self.run_task_row(row)
+                outcome: dict[str, Any] = {
+                    "type": "done",
+                    "row_id": row["id"],
+                    "result_path": result_path,
+                }
+                n_done += 1
+                ok = True
+            except Exception as exc:  # noqa: BLE001 - record and continue
+                outcome = {
+                    "type": "failed",
+                    "row_id": row["id"],
+                    "error": repr(exc),
+                }
+                n_failed += 1
+                ok = False
+                print(f"[worker {self.worker_id}] FAILED row {row['id']}: {exc!r}", flush=True)
+            try:
+                self._send(outcome)
+                self._recv()  # ack (None means the supervisor went away)
+            except (OSError, ValueError):
+                print(
+                    f"[worker {self.worker_id}] supervisor connection lost "
+                    f"while reporting; exiting",
+                    flush=True,
+                )
+                break
+            if ok:
+                print(
+                    f"[worker {self.worker_id}] done row {row['id']} "
+                    f"-> {result_path} ({time.perf_counter() - t0:.1f}s)",
+                    flush=True,
+                )
+        print(
+            f"[worker {self.worker_id}] served done={n_done} failed={n_failed}",
+            flush=True,
+        )
         return n_done
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Generic dispatch worker (one per device; supervisor child)."
+    )
+    ap.add_argument("--backend", choices=["vulkan", "cuda", "cpu"], required=True,
+                    help="backend this worker holds (also its claim preference)")
+    ap.add_argument("--worker-id", required=True,
+                    help="worker name (e.g. vulkan-1)")
+    ap.add_argument("--pool", default="default",
+                    help="pool this worker belongs to (default: default)")
+    ap.add_argument("--job-runner", action="append", default=None,
+                    metavar="NAME=PATH",
+                    help="runner for a job ('name=module:Class' or "
+                         "'module:Class' = gated); repeatable; default: all "
+                         "five jobs")
+    ap.add_argument("--tmax", type=int, default=2816,
+                    help="decode-graph Tmax the arena binds once (default 2816, "
+                         "covers the pilot max 2789)")
+    ap.add_argument("--chunk", type=int, default=512,
+                    help="chunked-prefill chunk size (default 512)")
+    ap.add_argument("--max-buffer-mib", type=int, default=4095,
+                    help="ggml Vulkan single-buffer cap in MiB (default 4095)")
+    ap.add_argument("--supervisor-host", default="127.0.0.1",
+                    help="supervisor host (default 127.0.0.1)")
+    ap.add_argument("--supervisor-port", type=int, default=8765,
+                    help="supervisor port (default 8765)")
+    return ap
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    try:
+        specs = parse_runner_specs(args.job_runner or list(DEFAULT_RUNNERS))
+    except ValueError as exc:
+        print(f"[worker] {exc}", file=sys.stderr)
+        return 2
+    try:
+        runners = {name: load_runner(dotted) for name, dotted in specs.items()}
+    except (ImportError, AttributeError, TypeError) as exc:
+        print(f"[worker] cannot load runner: {exc}", file=sys.stderr)
+        return 2
+    worker = Worker(
+        backend_name=args.backend,
+        worker_id=args.worker_id,
+        pool=args.pool,
+        runners=runners,
+        tmax=args.tmax,
+        chunk_size=args.chunk,
+        max_buffer_mib=args.max_buffer_mib,
+        supervisor_host=args.supervisor_host,
+        supervisor_port=args.supervisor_port,
+    )
+    try:
+        worker.start()
+        worker.serve()
+    finally:
+        worker.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
