@@ -67,6 +67,33 @@ class _RowDeclined(Exception):
         self.ctx_max = int(ctx_max)
 
 
+def is_oom_error(exc: BaseException) -> bool:
+    """True when an exception looks like an out-of-memory failure (6g).
+
+    The backends raise different types, so this is message /
+    class-name based (the worker never imports a backend module):
+    - torch.OutOfMemoryError (class name "OutOfMemoryError") and any
+      exception whose message says "out of memory" (torch CUDA OOM);
+    - host MemoryError;
+    - ggml allocation failures raise RuntimeError("... returned NULL")
+      (ggml_backend_alloc_ctx_tensors / ggml_init / ggml_new_tensor_*).
+    Anything else (a wiring bug, a non-finite-logits error, a
+    validation failure, a ggml graph-compute failure) is NOT an OOM
+    and is reported as failed, not migrated.
+    """
+    if isinstance(exc, MemoryError):
+        return True
+    if type(exc).__name__ in ("OutOfMemoryError", "CUDAOutOfMemoryError"):
+        return True
+    msg = str(exc).lower()
+    if "out of memory" in msg:
+        return True
+    if "returned null" in msg and ("ggml" in msg or "alloc" in msg
+                                  or "tensor" in msg):
+        return True
+    return False
+
+
 class Worker:
     """One backend, one arena, driven by the supervisor over IPC."""
 
@@ -344,6 +371,22 @@ class Worker:
         # placement_note pattern. The job deserializes it, updates it,
         # and returns it in the summary.
         args.task_state = row.get("task_state")
+        # Phase 6g: mid-run progress reports. The job (gated) calls
+        # this every progress_every generated tokens with a TaskState
+        # dict snapshot; the supervisor stores it opaquely on the row
+        # (see the "progress" message type), so a dead worker's row
+        # is requeued WITH its last-known state. Best effort only --
+        # a lost report just means the supervisor holds an older
+        # state; it must never kill the task.
+        def _report_progress(state_dict: dict[str, Any]) -> None:
+            try:
+                self._send({"type": "progress", "row_id": row["id"],
+                            "task_state": state_dict})
+                self._recv()  # ack (None means the supervisor went away)
+            except (AssertionError, OSError, ValueError):
+                pass
+
+        args.on_progress = _report_progress
         row_data, prompt_ids = runner.load_row(ctx, args, task_id)
         # Claim-time decline (Phase 6d fallback -- dispatch-time placement
         # is primary): the supervisor places by max_new alone when the
@@ -439,6 +482,25 @@ class Worker:
                 ok = False
                 print(f"[worker {self.worker_id}] DECLINED row {row_id}: {exc.reason}", flush=True)
             except Exception as exc:  # noqa: BLE001 - record and continue
+                if is_oom_error(exc):
+                    # Phase 6g (Q4): mid-task OOM -- re-probe (refresh
+                    # the probe + ctx_max from current free, and report
+                    # the new ctx_max to the supervisor) and then exit
+                    # deliberately. The supervisor sees the broken
+                    # connection, requeues the row WITH its last-known
+                    # TaskState, and restarts this worker; the next
+                    # worker resumes from tokens. Exiting (rather than
+                    # reporting failed) is the migration path: a fresh
+                    # backend on restart is more robust than
+                    # continuing on a backend that just OOM'd. No
+                    # outcome is sent for this row -- the supervisor
+                    # treats the EOF as a worker death.
+                    print(f"[worker {self.worker_id}] OOM mid-row {row['id']}: "
+                          f"{exc!r}; re-probing and exiting to migrate", flush=True)
+                    self._reprobe_after_oom()
+                    print(f"[worker {self.worker_id}] exiting after OOM "
+                          f"(supervisor will migrate row {row['id']})", flush=True)
+                    break
                 outcome = {
                     "type": "failed",
                     "row_id": row["id"],

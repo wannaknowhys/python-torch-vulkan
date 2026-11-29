@@ -488,6 +488,18 @@ class Supervisor:
                 info["busy"] = False
                 info["current_row_id"] = None
                 return {"type": "ack"}
+            if mtype == "progress":
+                row = self._rows.get(int(msg["row_id"]))
+                if row is not None and row["status"] == "running":
+                    # Phase 6g: the worker reports the task's current
+                    # TaskState mid-run. Stored opaquely (a JSON dict);
+                    # the supervisor never reads its fields (guard
+                    # rule 7). If this worker dies, the row is requeued
+                    # WITH this last-known state, so the next worker
+                    # resumes from tokens instead of from scratch.
+                    if msg.get("task_state") is not None:
+                        row["task_state"] = msg["task_state"]
+                return {"type": "ack"}
             if mtype == "failed":
                 row = self._rows.get(int(msg["row_id"]))
                 if row is not None and row["status"] == "running":
