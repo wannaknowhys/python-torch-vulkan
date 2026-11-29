@@ -108,11 +108,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"supervisor host (default {DEFAULT_HOST})")
     ap.add_argument("--supervisor-port", type=int, default=DEFAULT_PORT,
                     help=f"supervisor port (default {DEFAULT_PORT})")
-    ap.add_argument("--tmax", type=int, default=2816,
-                    help="decode-graph Tmax the workers' arenas bind once "
+    ap.add_argument("--ctx", type=int, default=2816,
+                    help="decode-graph ctx the workers' arenas bind once "
                          "(default 2816, covers the pilot max 2789)")
-    ap.add_argument("--chunk", type=int, default=512,
-                    help="chunked-prefill chunk size (default 512)")
+    ap.add_argument("--u-batch", type=int, default=512,
+                    help="chunked-prefill u_batch (default 512)")
     ap.add_argument("--max-buffer-mib", type=int, default=4095,
                     help="ggml Vulkan single-buffer cap in MiB (default 4095)")
     ap.add_argument("--drain", action="store_true",
@@ -143,8 +143,8 @@ def main() -> int:
         port=args.supervisor_port,
         worker_specs=worker_specs,
         runner_specs=list(runner_specs.items()),
-        tmax=args.tmax,
-        chunk_size=args.chunk,
+        ctx=args.ctx,
+        u_batch=args.u_batch,
         max_buffer_mib=args.max_buffer_mib,
         backend_dir=BACKEND_DIR,
         research_dir=research_dir,

@@ -26,7 +26,7 @@ At most four methods (design section 3.1):
         Turn one merged run dict (from jobs/generator.py) into the job's
         args namespace (parser defaults + run keys win). The worker then
         applies its own overrides (args.device = its backend,
-        args.no_prefill = False, args.prefill_chunk, args.task).
+        args.no_prefill = False, args.u_batch, args.task).
     load_row(ctx, args, task_id) -> (row, prompt_ids)
         Resolve one task id to its task record + prompt token ids.
     run(ctx, backend, row, task_id, prompt_ids, args) -> (summary, result_path)

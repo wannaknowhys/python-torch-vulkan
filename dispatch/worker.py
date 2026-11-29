@@ -63,8 +63,8 @@ class Worker:
         worker_id: str,
         pool: str = "default",
         runners: dict[str, JobRunner],
-        tmax: int = 2816,
-        chunk_size: int = 512,
+        ctx: int = 2816,
+        u_batch: int = 512,
         max_buffer_mib: int = 4095,
         supervisor_host: str = "127.0.0.1",
         supervisor_port: int = 8765,
@@ -73,8 +73,8 @@ class Worker:
         self.worker_id = worker_id
         self.pool = pool
         self._runners = dict(runners)
-        self.tmax = tmax
-        self.chunk_size = chunk_size
+        self.ctx = ctx
+        self.u_batch = u_batch
         self.max_buffer_mib = max_buffer_mib
         self.supervisor_host = supervisor_host
         self.supervisor_port = supervisor_port
@@ -99,11 +99,11 @@ class Worker:
         from backends import get_backend  # noqa: E402
         self.backend = get_backend(self.backend_name, BACKEND_DIR)
         self.backend.load(job_cfg.MODEL_DIR, config=job_cfg)
-        self.backend.prepare(self.tmax)
+        self.backend.prepare(self.ctx)
         print(
             f"[worker {self.worker_id}] backend={self.backend_name} "
-            f"prepared tmax={self.tmax} (prepared_tmax="
-            f"{self.backend.prepared_tmax})",
+            f"prepared ctx={self.ctx} (prepared_ctx="
+            f"{self.backend.prepared_ctx})",
             flush=True,
         )
         self._connect()
@@ -137,7 +137,7 @@ class Worker:
             "worker_id": self.worker_id,
             "backend": self.backend_name,
             "pool": self.pool,
-            "ctx_max": self.tmax,
+            "ctx_max": self.ctx,
         })
         msg = self._recv()
         if msg is None or msg.get("type") != "welcome":
@@ -193,7 +193,7 @@ class Worker:
         args.task = task_id
         # Worker rule: chunked prefill only (no saved-prefill reuse).
         args.no_prefill = False
-        args.prefill_chunk = int(run.get("prefill_chunk", self.chunk_size))
+        args.u_batch = int(run.get("u_batch", self.u_batch))
         row_data, prompt_ids = runner.load_row(ctx, args, task_id)
         _summary, result_path = runner.run(
             ctx, self.backend, row_data, task_id, prompt_ids, args
@@ -304,11 +304,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="runner for a job ('name=module:Class' or "
                          "'module:Class' = gated); repeatable; default: all "
                          "five jobs")
-    ap.add_argument("--tmax", type=int, default=2816,
-                    help="decode-graph Tmax the arena binds once (default 2816, "
+    ap.add_argument("--ctx", type=int, default=2816,
+                    help="decode-graph ctx the arena binds once (default 2816, "
                          "covers the pilot max 2789)")
-    ap.add_argument("--chunk", type=int, default=512,
-                    help="chunked-prefill chunk size (default 512)")
+    ap.add_argument("--u-batch", type=int, default=512,
+                    help="chunked-prefill u_batch (default 512)")
     ap.add_argument("--max-buffer-mib", type=int, default=4095,
                     help="ggml Vulkan single-buffer cap in MiB (default 4095)")
     ap.add_argument("--supervisor-host", default="127.0.0.1",
@@ -335,8 +335,8 @@ def main() -> int:
         worker_id=args.worker_id,
         pool=args.pool,
         runners=runners,
-        tmax=args.tmax,
-        chunk_size=args.chunk,
+        ctx=args.ctx,
+        u_batch=args.u_batch,
         max_buffer_mib=args.max_buffer_mib,
         supervisor_host=args.supervisor_host,
         supervisor_port=args.supervisor_port,

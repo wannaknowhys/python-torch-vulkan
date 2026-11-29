@@ -17,7 +17,7 @@ Lifecycle (job order matters on the 590 -- see VulkanBackend):
                              # the resident graph and the decode graph each
                              # hold a full copy of the weights, so they must
                              # never be alive at the same time on the 590.
-    prepare(tmax)            # bind the decode graph (vulkan); no-op on torch
+    prepare(ctx)            # bind the decode graph (vulkan); no-op on torch
     decode_step(tok, pos)    # one step; the job drives feed + generation
     reset()                  # clear caches between tasks (arena worker reuse)
     close()                  # free device state
@@ -97,23 +97,23 @@ class Backend(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def prepare(self, tmax: int) -> None:
-        """Bind the decode graph for sequences up to tmax positions.
+    def prepare(self, ctx: int) -> None:
+        """Bind the decode graph for sequences up to ctx positions.
 
-        Idempotent and monotonic: calling prepare() again with a tmax no
+        Idempotent and monotonic: calling prepare() again with a ctx no
         larger than the bound one is a no-op (the arena worker prepares
-        once at max tmax and reuses the graph); a larger tmax rebinds.
+        once at max ctx and reuses the graph); a larger ctx rebinds.
         Backends with no fixed-size graph (torch) implement this as a
         no-op and say so; the cache grows dynamically there.
         """
         raise NotImplementedError
 
     @property
-    def prepared_tmax(self) -> int | None:
-        """Tmax of the currently bound decode graph, or None.
+    def prepared_ctx(self) -> int | None:
+        """ctx of the currently bound decode graph, or None.
 
         The forward framework skips prepare() when this is already >=
-        the needed tmax (arena reuse). Torch backends return None (no
+        the needed ctx (arena reuse). Torch backends return None (no
         bound graph; prepare() is a no-op there)."""
         return None
 
@@ -177,7 +177,7 @@ class Backend(ABC):
         graph and the decode graph each hold a full copy of the weights,
         so the resident prefill of the next task cannot run while a decode
         graph is bound). The arena worker does NOT call this between
-        tasks -- it prepares once at max tmax and reuses the graph via
+        tasks -- it prepares once at max ctx and reuses the graph via
         reset(). Torch backends implement this as a no-op."""
         raise NotImplementedError
 

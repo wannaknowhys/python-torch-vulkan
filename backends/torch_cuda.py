@@ -159,9 +159,9 @@ class TorchBackend(Backend):
         print(f"[torch-{self.name}] model loaded on {self.device} "
               f"dtype={self.torch_dtype} layers={len(layers)}", flush=True)
 
-    def prepare(self, tmax: int) -> None:
+    def prepare(self, ctx: int) -> None:
         # No-op by design: torch has no fixed-size graph; the KV cache
-        # grows dynamically, so there is nothing to bind at tmax.
+        # grows dynamically, so there is nothing to bind at ctx.
         return None
 
     def prefill(self, prompt_ids: list[int]) -> PrefillResult:

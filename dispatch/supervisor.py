@@ -77,8 +77,8 @@ class Supervisor:
         port: int = DEFAULT_PORT,
         worker_specs: list[dict[str, str]],
         runner_specs: list[tuple[str, str]],
-        tmax: int = 2816,
-        chunk_size: int = 512,
+        ctx: int = 2816,
+        u_batch: int = 512,
         max_buffer_mib: int = 4095,
         backend_dir: Path,
         research_dir: Path,
@@ -88,8 +88,8 @@ class Supervisor:
         self.port = port
         self._worker_specs = list(worker_specs)
         self.runner_specs = list(runner_specs)
-        self.tmax = tmax
-        self.chunk_size = chunk_size
+        self.ctx = ctx
+        self.u_batch = u_batch
         self.max_buffer_mib = max_buffer_mib
         self.backend_dir = Path(backend_dir)
         self.research_dir = Path(research_dir)
@@ -217,8 +217,8 @@ class Supervisor:
             "--pool", spec["pool"],
             "--supervisor-host", self.host,
             "--supervisor-port", str(self.port),
-            "--tmax", str(self.tmax),
-            "--chunk", str(self.chunk_size),
+            "--ctx", str(self.ctx),
+            "--u-batch", str(self.u_batch),
             "--max-buffer-mib", str(self.max_buffer_mib),
         ]
         for name, dotted in self.runner_specs:

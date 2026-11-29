@@ -51,49 +51,49 @@ def _cfg_get(config: Any, name: str) -> Any:
 # Decode graph (verbatim from step3-gated-decode-vk.py, gate removed)
 # ---------------------------------------------------------------------------
 
-def decode_full_layer_nodes(vk, ctx, B, Aq, Ag, Ak, Av, Ao, Amlpg, Amlpu, Amlpd,
+def decode_full_layer_nodes(vk, gctx, B, Aq, Ag, Ak, Av, Ao, Amlpg, Amlpu, Amlpd,
                             Wn_in, Wn_post, Wn_q, Wn_k, pos_ptr, mask_ptr,
-                            Kcache, Vcache, Tmax):
+                            Kcache, Vcache, ctx):
     """Verbatim copy of step3-gated-decode-vk.py decode_full_layer_nodes
     (L70-125). One full_attention layer at M=1 with KV cache."""
     b = vk.base
-    Hn = b.ggml_mul(ctx, b.ggml_rms_norm(ctx, B, ctypes.c_float(fm.EPS)), Wn_in)
-    Q2 = b.ggml_mul_mat(ctx, Aq, Hn)
-    G2 = b.ggml_mul_mat(ctx, Ag, Hn)
-    K2 = b.ggml_mul_mat(ctx, Ak, Hn)
-    V2 = b.ggml_mul_mat(ctx, Av, Hn)
-    Q3 = b.ggml_reshape_3d(ctx, Q2, fm.HEAD_DIM, fm.HEADS, 1)
-    K3 = b.ggml_reshape_3d(ctx, K2, fm.HEAD_DIM, fm.KV_HEADS, 1)
-    V3 = b.ggml_reshape_3d(ctx, V2, fm.HEAD_DIM, fm.KV_HEADS, 1)
-    Qn = b.ggml_mul(ctx, b.ggml_rms_norm(ctx, Q3, ctypes.c_float(fm.EPS)), Wn_q)
-    Kn = b.ggml_mul(ctx, b.ggml_rms_norm(ctx, K3, ctypes.c_float(fm.EPS)), Wn_k)
-    Qr = fm.rope_node(vk, ctx, Qn, pos_ptr)
-    Kr = fm.rope_node(vk, ctx, Kn, pos_ptr)
-    Qp = b.ggml_permute(ctx, Qr, 0, 2, 1, 3)   # (256, 1, 8)
-    Kp = b.ggml_permute(ctx, Kr, 0, 2, 1, 3)   # (256, 1, 2)
-    Vp = b.ggml_permute(ctx, V3, 0, 2, 1, 3)   # (256, 1, 2)
-    Qp = b.ggml_cont(ctx, Qp)
-    Kp = b.ggml_cont(ctx, Kp)
-    S_past = b.ggml_mul_mat(ctx, Kcache, Qp)    # (Tmax, 1, 8); cache leaf is contiguous
-    S_cur = b.ggml_mul_mat(ctx, Kp, Qp)         # (1, 1, 8)
-    S = b.ggml_concat(ctx, S_past, S_cur, 0)    # (Tmax+1, 1, 8)
-    P = b.ggml_soft_max_ext(ctx, S, mask_ptr, fm.SCALE, 0.0)
-    Vt_past = b.ggml_cont(ctx, b.ggml_transpose(ctx, Vcache))  # (Tmax, 256, 2)
-    Vt_cur = b.ggml_cont(ctx, b.ggml_transpose(ctx, Vp))       # (1, 256, 2)
-    Vt = b.ggml_concat(ctx, Vt_past, Vt_cur, 0)  # (Tmax+1, 256, 2)
-    O3 = b.ggml_mul_mat(ctx, Vt, P)              # (256, 1, 8)
-    O3p = b.ggml_permute(ctx, O3, 0, 2, 1, 3)
-    O2 = b.ggml_cont_2d(ctx, O3p, fm.HEADS * fm.HEAD_DIM, 1)  # (2048, 1)
-    Gs = b.ggml_sigmoid(ctx, G2)
-    Og = b.ggml_mul(ctx, O2, Gs)
-    Ao_out = b.ggml_mul_mat(ctx, Ao, Og)         # (1024, 1)
-    R1 = b.ggml_add(ctx, B, Ao_out)
-    H2 = b.ggml_mul(ctx, b.ggml_rms_norm(ctx, R1, ctypes.c_float(fm.EPS)), Wn_post)
-    Gm = b.ggml_mul_mat(ctx, Amlpg, H2)
-    Um = b.ggml_mul_mat(ctx, Amlpu, H2)
-    Hm = b.ggml_swiglu_split(ctx, Gm, Um)
-    Ym = b.ggml_mul_mat(ctx, Amlpd, Hm)
-    Y = b.ggml_add(ctx, R1, Ym)
+    Hn = b.ggml_mul(gctx, b.ggml_rms_norm(gctx, B, ctypes.c_float(fm.EPS)), Wn_in)
+    Q2 = b.ggml_mul_mat(gctx, Aq, Hn)
+    G2 = b.ggml_mul_mat(gctx, Ag, Hn)
+    K2 = b.ggml_mul_mat(gctx, Ak, Hn)
+    V2 = b.ggml_mul_mat(gctx, Av, Hn)
+    Q3 = b.ggml_reshape_3d(gctx, Q2, fm.HEAD_DIM, fm.HEADS, 1)
+    K3 = b.ggml_reshape_3d(gctx, K2, fm.HEAD_DIM, fm.KV_HEADS, 1)
+    V3 = b.ggml_reshape_3d(gctx, V2, fm.HEAD_DIM, fm.KV_HEADS, 1)
+    Qn = b.ggml_mul(gctx, b.ggml_rms_norm(gctx, Q3, ctypes.c_float(fm.EPS)), Wn_q)
+    Kn = b.ggml_mul(gctx, b.ggml_rms_norm(gctx, K3, ctypes.c_float(fm.EPS)), Wn_k)
+    Qr = fm.rope_node(vk, gctx, Qn, pos_ptr)
+    Kr = fm.rope_node(vk, gctx, Kn, pos_ptr)
+    Qp = b.ggml_permute(gctx, Qr, 0, 2, 1, 3)   # (256, 1, 8)
+    Kp = b.ggml_permute(gctx, Kr, 0, 2, 1, 3)   # (256, 1, 2)
+    Vp = b.ggml_permute(gctx, V3, 0, 2, 1, 3)   # (256, 1, 2)
+    Qp = b.ggml_cont(gctx, Qp)
+    Kp = b.ggml_cont(gctx, Kp)
+    S_past = b.ggml_mul_mat(gctx, Kcache, Qp)    # (ctx, 1, 8); cache leaf is contiguous
+    S_cur = b.ggml_mul_mat(gctx, Kp, Qp)         # (1, 1, 8)
+    S = b.ggml_concat(gctx, S_past, S_cur, 0)    # (ctx+1, 1, 8)
+    P = b.ggml_soft_max_ext(gctx, S, mask_ptr, fm.SCALE, 0.0)
+    Vt_past = b.ggml_cont(gctx, b.ggml_transpose(gctx, Vcache))  # (ctx, 256, 2)
+    Vt_cur = b.ggml_cont(gctx, b.ggml_transpose(gctx, Vp))       # (1, 256, 2)
+    Vt = b.ggml_concat(gctx, Vt_past, Vt_cur, 0)  # (ctx+1, 256, 2)
+    O3 = b.ggml_mul_mat(gctx, Vt, P)              # (256, 1, 8)
+    O3p = b.ggml_permute(gctx, O3, 0, 2, 1, 3)
+    O2 = b.ggml_cont_2d(gctx, O3p, fm.HEADS * fm.HEAD_DIM, 1)  # (2048, 1)
+    Gs = b.ggml_sigmoid(gctx, G2)
+    Og = b.ggml_mul(gctx, O2, Gs)
+    Ao_out = b.ggml_mul_mat(gctx, Ao, Og)         # (1024, 1)
+    R1 = b.ggml_add(gctx, B, Ao_out)
+    H2 = b.ggml_mul(gctx, b.ggml_rms_norm(gctx, R1, ctypes.c_float(fm.EPS)), Wn_post)
+    Gm = b.ggml_mul_mat(gctx, Amlpg, H2)
+    Um = b.ggml_mul_mat(gctx, Amlpu, H2)
+    Hm = b.ggml_swiglu_split(gctx, Gm, Um)
+    Ym = b.ggml_mul_mat(gctx, Amlpd, Hm)
+    Y = b.ggml_add(gctx, R1, Ym)
     nodes = {"norm_in": Hn, "q_proj": Q2, "gate_proj": G2, "k_proj": K2,
              "v_proj": V2, "q_norm": Qn, "k_norm": Kn, "rope_q": Qr,
              "rope_k": Kr, "scores_past": S_past, "scores_cur": S_cur,
@@ -106,7 +106,7 @@ def decode_full_layer_nodes(vk, ctx, B, Aq, Ag, Ak, Av, Ao, Amlpg, Amlpu, Amlpd,
 
 
 class DecodeModel:
-    """One backend/ctx/graph/buffer for the WHOLE model at M=1, Tmax positions.
+    """One backend/ctx/graph/buffer for the WHOLE model at M=1, ctx positions.
 
     Copy of step3.DecodeFullModel (via GatedDecodeFullModel) with the gate
     removed: the steer leaves are still there (one host-updatable (1024,)
@@ -115,29 +115,29 @@ class DecodeModel:
     the STEERED residual -- exactly as before.
     """
 
-    def __init__(self, vk, ALL, emb, w_final, Tmax, steer_layers=(15, 19)):
+    def __init__(self, vk, ALL, emb, w_final, ctx, steer_layers=(15, 19)):
         self.vk = vk
         self.b = vk.base
-        self.ctx = self.b.ggml_init(fm.GgmlInitParams(256 * 1024 * 1024, None, True))
-        if not self.ctx:
+        self.gctx = self.b.ggml_init(fm.GgmlInitParams(256 * 1024 * 1024, None, True))
+        if not self.gctx:
             raise RuntimeError("ggml_init returned NULL")
         self.buf = None
         self.graph = None
-        self.Tmax = Tmax
+        self.ctx = ctx
         self.uploads = []
         self.steer_layers = tuple(steer_layers)
 
         def leaf2d(ne0, ne1, arr_in_out):
-            p = self.b.ggml_new_tensor_2d(self.ctx, fm.GGML_F32, ne0, ne1)
+            p = self.b.ggml_new_tensor_2d(self.gctx, fm.GGML_F32, ne0, ne1)
             self.uploads.append((p, np.ascontiguousarray(arr_in_out.T.astype(np.float32))))
             return p
 
         def leaf1d(n, arr):
-            p = self.b.ggml_new_tensor_1d(self.ctx, fm.GGML_F32, n)
+            p = self.b.ggml_new_tensor_1d(self.gctx, fm.GGML_F32, n)
             self.uploads.append((p, np.ascontiguousarray(arr.astype(np.float32))))
             return p
 
-        self.emb_leaf = self.b.ggml_new_tensor_2d(self.ctx, fm.GGML_F32, fm.HIDDEN, fm.VOCAB)
+        self.emb_leaf = self.b.ggml_new_tensor_2d(self.gctx, fm.GGML_F32, fm.HIDDEN, fm.VOCAB)
         self._emb = np.ascontiguousarray(emb, dtype=np.float32)
         self.uploads.append((self.emb_leaf, self._emb))
         self.wf_leaf = leaf1d(fm.HIDDEN, w_final)
@@ -158,10 +158,10 @@ class DecodeModel:
                     "Wn_q": leaf1d(fm.HEAD_DIM, W["w_qn"]),
                     "Wn_k": leaf1d(fm.HEAD_DIM, W["w_kn"]),
                 }
-                Kc = self.b.ggml_new_tensor_3d(self.ctx, fm.GGML_F32, 256, Tmax, 2)
-                Vc = self.b.ggml_new_tensor_3d(self.ctx, fm.GGML_F32, 256, Tmax, 2)
-                self.uploads.append((Kc, np.zeros((2, Tmax, 256), dtype=np.float32)))
-                self.uploads.append((Vc, np.zeros((2, Tmax, 256), dtype=np.float32)))
+                Kc = self.b.ggml_new_tensor_3d(self.gctx, fm.GGML_F32, 256, ctx, 2)
+                Vc = self.b.ggml_new_tensor_3d(self.gctx, fm.GGML_F32, 256, ctx, 2)
+                self.uploads.append((Kc, np.zeros((2, ctx, 256), dtype=np.float32)))
+                self.uploads.append((Vc, np.zeros((2, ctx, 256), dtype=np.float32)))
                 L["Kcache"] = Kc
                 L["Vcache"] = Vc
             else:
@@ -180,11 +180,11 @@ class DecodeModel:
                     "_dt": W["dt_bias"],
                     "_ssm_a": W["ssm_a"],
                 }
-                p = self.b.ggml_new_tensor_2d(self.ctx, fm.GGML_F32, fm.D_CONV, fm.QKV_DIM)
+                p = self.b.ggml_new_tensor_2d(self.gctx, fm.GGML_F32, fm.D_CONV, fm.QKV_DIM)
                 self.uploads.append((p, np.ascontiguousarray(W["Wconv"].astype(np.float32))))
                 L["Aconv"] = p
-                cs = self.b.ggml_new_tensor_3d(self.ctx, fm.GGML_F32, fm.D_CONV - 1, fm.QKV_DIM, 1)
-                st = self.b.ggml_new_tensor_4d(self.ctx, fm.GGML_F32, fm.S, fm.S, fm.H_HEADS, 1)
+                cs = self.b.ggml_new_tensor_3d(self.gctx, fm.GGML_F32, fm.D_CONV - 1, fm.QKV_DIM, 1)
+                st = self.b.ggml_new_tensor_4d(self.gctx, fm.GGML_F32, fm.S, fm.S, fm.H_HEADS, 1)
                 self.uploads.append((cs, np.zeros((fm.QKV_DIM, fm.D_CONV - 1), dtype=np.float32)))
                 self.uploads.append((st, np.zeros((fm.H_HEADS, fm.S, fm.S), dtype=np.float32)))
                 L["conv_states"] = cs
@@ -199,11 +199,11 @@ class DecodeModel:
         self.steer_zero = np.zeros((fm.HIDDEN,), dtype=np.float32)
         self.steer_leaf = {}
         for li in self.steer_layers:
-            p = self.b.ggml_new_tensor_1d(self.ctx, fm.GGML_F32, fm.HIDDEN)
+            p = self.b.ggml_new_tensor_1d(self.gctx, fm.GGML_F32, fm.HIDDEN)
             self.uploads.append((p, self.steer_zero.copy()))
             self.steer_leaf[li] = p
         # Zero arrays for reset() (same shapes as the state uploads).
-        self._kv_zero = np.zeros((2, Tmax, 256), dtype=np.float32)
+        self._kv_zero = np.zeros((2, ctx, 256), dtype=np.float32)
         self._conv_zero = np.zeros((fm.QKV_DIM, fm.D_CONV - 1), dtype=np.float32)
         self._state_zero = np.zeros((fm.H_HEADS, fm.S, fm.S), dtype=np.float32)
 
@@ -217,34 +217,34 @@ class DecodeModel:
         b = self.b
         if self.graph is not None:
             raise RuntimeError("bind() called twice")
-        self.ids_leaf = b.ggml_new_tensor_1d(self.ctx, fm.GGML_I32, 1)
-        self.pos = b.ggml_new_tensor_1d(self.ctx, fm.GGML_I32, 1)
-        self.mask = b.ggml_new_tensor_2d(self.ctx, fm.GGML_F32, self.Tmax + 1, 1)
+        self.ids_leaf = b.ggml_new_tensor_1d(self.gctx, fm.GGML_I32, 1)
+        self.pos = b.ggml_new_tensor_1d(self.gctx, fm.GGML_I32, 1)
+        self.mask = b.ggml_new_tensor_2d(self.gctx, fm.GGML_F32, self.ctx + 1, 1)
         bind_uploads = []
         dt_leaves = {}
         for li, L in enumerate(self.layers):
             if fm.LAYER_TYPES[li] == "linear_attention":
-                dt_t = b.ggml_new_tensor_2d(self.ctx, fm.GGML_F32, fm.H_HEADS, 1)
-                ssm_t = b.ggml_new_tensor_2d(self.ctx, fm.GGML_F32, fm.H_HEADS, 1)
+                dt_t = b.ggml_new_tensor_2d(self.gctx, fm.GGML_F32, fm.H_HEADS, 1)
+                ssm_t = b.ggml_new_tensor_2d(self.gctx, fm.GGML_F32, fm.H_HEADS, 1)
                 bind_uploads.append((dt_t, fm._tiled_16xM(L["_dt"], 1)))
                 bind_uploads.append((ssm_t, fm._tiled_16xM(L["_ssm_a"], 1)))
                 dt_leaves[li] = (dt_t, ssm_t)
-        H = b.ggml_get_rows(self.ctx, self.emb_leaf, self.ids_leaf)
+        H = b.ggml_get_rows(self.gctx, self.emb_leaf, self.ids_leaf)
         nodes_all = {"embed": H}
         sampled_ptrs = {}
         self.readbacks = {}
         for li, L in enumerate(self.layers):
             if fm.LAYER_TYPES[li] == "full_attention":
                 H, nd = decode_full_layer_nodes(
-                    self.vk, self.ctx, H, L["Aq"], L["Ag"], L["Ak"], L["Av"],
+                    self.vk, self.gctx, H, L["Aq"], L["Ag"], L["Ak"], L["Av"],
                     L["Ao"], L["Amlpg"], L["Amlpu"], L["Amlpd"], L["Wn_in"],
                     L["Wn_post"], L["Wn_q"], L["Wn_k"], self.pos, self.mask,
-                    L["Kcache"], L["Vcache"], self.Tmax)
+                    L["Kcache"], L["Vcache"], self.ctx)
                 self.readbacks[li] = {"kr": nd["rope_k"], "v2": nd["v_proj"]}
             else:
                 dt_t, ssm_t = dt_leaves[li]
                 H, nd = fm.layer0_graph_nodes(
-                    self.vk, self.ctx, H, L["Aqkv"], L["Az"], L["Aa"], L["Ab"],
+                    self.vk, self.gctx, H, L["Aqkv"], L["Az"], L["Aa"], L["Ab"],
                     L["Aconv"], L["Aout"], L["Amlpg"], L["Amlpu"], L["Amlpd"],
                     L["Wn_in"], L["Wn_post"], L["Wn_gdn"], dt_t, ssm_t,
                     L["conv_states"], L["state"], 1)
@@ -252,7 +252,7 @@ class DecodeModel:
             # Steer ADD after L15/L19: the ADD output flows to the next
             # layer AND is what sampled_ptrs reads (steered residual).
             if li in self.steer_layers:
-                H = b.ggml_add(self.ctx, H, self.steer_leaf[li])
+                H = b.ggml_add(self.gctx, H, self.steer_leaf[li])
                 nodes_all[f"L{li}-steer"] = H
             for k, v in nd.items():
                 nodes_all[f"L{li}-{k}"] = v
@@ -260,9 +260,9 @@ class DecodeModel:
                 sampled_ptrs[li] = H
         self.H_out = H
         self.sampled_ptrs = sampled_ptrs
-        Hf = b.ggml_mul(self.ctx, b.ggml_rms_norm(
-            self.ctx, H, ctypes.c_float(fm.EPS)), self.wf_leaf)
-        logits = b.ggml_mul_mat(self.ctx, self.emb_leaf, Hf)
+        Hf = b.ggml_mul(self.gctx, b.ggml_rms_norm(
+            self.gctx, H, ctypes.c_float(fm.EPS)), self.wf_leaf)
+        logits = b.ggml_mul_mat(self.gctx, self.emb_leaf, Hf)
         nodes_all["final_norm"] = Hf
         nodes_all["logits"] = logits
         self.logits = logits
@@ -270,10 +270,10 @@ class DecodeModel:
             if not self.vk.supports(node):
                 raise RuntimeError(f"supports_op({name}) == false on Vulkan")
         self.n_nodes = len(nodes_all)
-        graph = b.ggml_new_graph(self.ctx)
+        graph = b.ggml_new_graph(self.gctx)
         b.ggml_build_forward_expand(graph, logits)
         t_alloc0 = time.perf_counter()
-        self.buf = b.ggml_backend_alloc_ctx_tensors(self.ctx, self.vk.backend)
+        self.buf = b.ggml_backend_alloc_ctx_tensors(self.gctx, self.vk.backend)
         self.alloc_ms = (time.perf_counter() - t_alloc0) * 1e3
         if not self.buf:
             raise RuntimeError("ggml_backend_alloc_ctx_tensors returned NULL")
@@ -293,9 +293,9 @@ class DecodeModel:
         b = self.b
         ids = np.array([tok_id], dtype=np.int32)
         pp = np.array([pos], dtype=np.int32)
-        mask = np.full((self.Tmax + 1,), -np.inf, dtype=np.float32)
+        mask = np.full((self.ctx + 1,), -np.inf, dtype=np.float32)
         mask[:pos] = 0.0
-        mask[self.Tmax] = 0.0
+        mask[self.ctx] = 0.0
         b.ggml_backend_tensor_set(self.ids_leaf, ids.ctypes.data_as(ctypes.c_void_p), 0, ids.nbytes)
         b.ggml_backend_tensor_set(self.pos, pp.ctypes.data_as(ctypes.c_void_p), 0, pp.nbytes)
         b.ggml_backend_tensor_set(self.mask, mask.ctypes.data_as(ctypes.c_void_p), 0, mask.nbytes)
@@ -320,7 +320,7 @@ class DecodeModel:
                 for h in range(2):
                     kh = np.ascontiguousarray(kr[h * 256:(h + 1) * 256])
                     vh = np.ascontiguousarray(v2[h * 256:(h + 1) * 256])
-                    off = (h * self.Tmax + pos) * 256 * 4
+                    off = (h * self.ctx + pos) * 256 * 4
                     b.ggml_backend_tensor_set(Kc, kh.ctypes.data_as(ctypes.c_void_p), off, 1024)
                     b.ggml_backend_tensor_set(Vc, vh.ctypes.data_as(ctypes.c_void_p), off, 1024)
             else:
@@ -366,9 +366,9 @@ class DecodeModel:
         if self.buf and self.vk._buffer_free is not None:
             self.vk._buffer_free(self.buf)
             self.buf = None
-        if self.ctx:
-            self.b.ggml_free(self.ctx)
-            self.ctx = None
+        if self.gctx:
+            self.b.ggml_free(self.gctx)
+            self.gctx = None
 
 
 # ---------------------------------------------------------------------------
@@ -387,7 +387,7 @@ class VulkanBackend(Backend):
         self._emb = None
         self._w_final = None
         self._dec: DecodeModel | None = None
-        self._tmax: int | None = None
+        self._ctx: int | None = None
         self._pending_steer: dict[int, np.ndarray | None] = {}
 
     # -- lifecycle ----------------------------------------------------------
@@ -408,8 +408,8 @@ class VulkanBackend(Backend):
               f"ggml={self._vk.ggml_version} text_params={text_params}", flush=True)
 
     @property
-    def prepared_tmax(self) -> int | None:
-        return self._tmax if self._dec is not None else None
+    def prepared_ctx(self) -> int | None:
+        return self._ctx if self._dec is not None else None
 
     def prefill(self, prompt_ids: list[int]) -> PrefillResult:
         """Resident full-prompt forward (fm.ResidentFullModel).
@@ -440,19 +440,19 @@ class VulkanBackend(Backend):
                                       for li, s in sampled.items()},
                              logits_last=np.ascontiguousarray(logits[-1]))
 
-    def prepare(self, tmax: int) -> None:
-        if self._dec is not None and int(tmax) <= self._tmax:
-            # Arena reuse: already bound at a sufficient tmax.
+    def prepare(self, ctx: int) -> None:
+        if self._dec is not None and int(ctx) <= self._ctx:
+            # Arena reuse: already bound at a sufficient ctx.
             return
         if self._dec is not None:
-            # Larger tmax needed: rebind (close + rebuild).
+            # Larger ctx needed: rebind (close + rebuild).
             self._dec.close()
             self._dec = None
         t0 = time.perf_counter()
         self._dec = DecodeModel(self._vk, self._ALL, self._emb, self._w_final,
-                                int(tmax), steer_layers=self.steer_layers)
+                                int(ctx), steer_layers=self.steer_layers)
         self._dec.bind()
-        self._tmax = int(tmax)
+        self._ctx = int(ctx)
         # Apply any deltas stashed by set_steer() before prepare().
         for li, vec in self._pending_steer.items():
             self._dec.set_steer(li, vec)
@@ -492,7 +492,7 @@ class VulkanBackend(Backend):
         if self._dec is not None:
             self._dec.close()
             self._dec = None
-        self._tmax = None
+        self._ctx = None
         self._pending_steer = {}
 
     def close(self) -> None:
