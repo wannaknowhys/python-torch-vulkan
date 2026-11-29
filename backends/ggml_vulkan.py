@@ -29,8 +29,6 @@ of core.forward, which steps the prompt through decode_step.
 from __future__ import annotations
 
 import ctypes
-import importlib.util
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -38,20 +36,7 @@ from typing import Any
 import numpy as np
 
 from .base import Backend, PrefillResult, StepResult
-
-WORK = Path(__file__).resolve().parent.parent
-
-
-def _load_fm():
-    """Load full-model-vk.py as a module (it is a script, not a package)."""
-    path = WORK / "full-model-vk.py"
-    spec = importlib.util.spec_from_file_location("full_model_vk", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["full_model_vk"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+from . import ggml_model as fm
 
 
 def _cfg_get(config: Any, name: str) -> Any:
@@ -71,7 +56,6 @@ def decode_full_layer_nodes(vk, ctx, B, Aq, Ag, Ak, Av, Ao, Amlpg, Amlpu, Amlpd,
                             Kcache, Vcache, Tmax):
     """Verbatim copy of step3-gated-decode-vk.py decode_full_layer_nodes
     (L70-125). One full_attention layer at M=1 with KV cache."""
-    fm = _FM
     b = vk.base
     Hn = b.ggml_mul(ctx, b.ggml_rms_norm(ctx, B, ctypes.c_float(fm.EPS)), Wn_in)
     Q2 = b.ggml_mul_mat(ctx, Aq, Hn)
@@ -121,9 +105,6 @@ def decode_full_layer_nodes(vk, ctx, B, Aq, Ag, Ak, Av, Ao, Amlpg, Amlpu, Amlpd,
     return Y, nodes
 
 
-_FM = None  # set by VulkanBackend.load(); the graph code reads fm.* via it.
-
-
 class DecodeModel:
     """One backend/ctx/graph/buffer for the WHOLE model at M=1, Tmax positions.
 
@@ -135,7 +116,6 @@ class DecodeModel:
     """
 
     def __init__(self, vk, ALL, emb, w_final, Tmax, steer_layers=(15, 19)):
-        fm = _FM
         self.vk = vk
         self.b = vk.base
         self.ctx = self.b.ggml_init(fm.GgmlInitParams(256 * 1024 * 1024, None, True))
@@ -234,7 +214,6 @@ class DecodeModel:
             self.steer_leaf[layer], arr.ctypes.data_as(ctypes.c_void_p), 0, arr.nbytes)
 
     def bind(self):
-        fm = _FM
         b = self.b
         if self.graph is not None:
             raise RuntimeError("bind() called twice")
@@ -311,7 +290,6 @@ class DecodeModel:
         NEXT step are written back on the host before returning.
         The job must have called set_steer() for this step already.
         """
-        fm = _FM
         b = self.b
         ids = np.array([tok_id], dtype=np.int32)
         pp = np.array([pos], dtype=np.int32)
@@ -366,7 +344,7 @@ class DecodeModel:
         """Zero the caches / GDN state / steer leaves for the next task."""
         b = self.b
         for li, L in enumerate(self.layers):
-            if _FM.LAYER_TYPES[li] == "full_attention":
+            if fm.LAYER_TYPES[li] == "full_attention":
                 for key in ("Kcache", "Vcache"):
                     ptr = L[key]
                     b.ggml_backend_tensor_set(ptr, self._kv_zero.ctypes.data_as(ctypes.c_void_p),
@@ -414,9 +392,6 @@ class VulkanBackend(Backend):
 
     # -- lifecycle ----------------------------------------------------------
     def load(self, model_dir: Path | str, config: Any = None) -> None:
-        global _FM
-        fm = _load_fm()
-        _FM = fm
         self._fm = fm
         ggml_bin = _cfg_get(config, "GGML_BIN_DIR")
         if ggml_bin:
