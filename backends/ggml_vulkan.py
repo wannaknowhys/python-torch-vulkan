@@ -10,7 +10,7 @@ Provenance of the graph code: DecodeModel below is GatedDecodeFullModel
 from step3-gated-decode-vk.py with the gate/strategy parts removed --
 the graph construction, the steer-leaf ADD nodes after L15/L19, the K/V
 cache writeback and the GDN conv/state writeback are verbatim. What changed:
-  * no `from core import ...` (the SteeringStrategy lived in __init__/step);
+  * no `from core import ...` (the gate / steering decision lived in __init__/step);
   * set_steer() is called by the JOB before each step (the leaf used to be
     set inside step() from the latched gate state);
   * step() returns (logits, sampled) and no longer observes the gate;

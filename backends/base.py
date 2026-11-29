@@ -3,7 +3,7 @@
 A backend is a dumb driver: it loads the model, runs one prefill, runs one
 decode step at a time, reads back hidden states, and applies a steering delta
 that the job hands it. It never imports core and never decides anything:
-the gate / strategy state machine lives in core.strategy and the run loop
+the gate / steering decision lives in core.strategy and the run loop
 lives in the job (jobs/run_gated.py via core.forward). The job is the only
 place that imports both core and backends.
 
@@ -34,7 +34,7 @@ Gate-input convention (the two backends genuinely differ, preserved here):
     noted in that file.
   * torch: gate_h19 is the UNSTEERED L19 residual (the hook reads it before
     applying the delta, exactly as step7's StateTriggeredSteerer did).
-The job feeds gate_h19 to core.strategy.SteeringStrategy.observe as-is.
+The job feeds gate_h19 to core.strategy.steer_hook as-is.
 """
 
 from __future__ import annotations
