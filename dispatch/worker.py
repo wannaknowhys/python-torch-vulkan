@@ -161,8 +161,9 @@ class Worker:
         # ctx_max from the design formula (backends.base.compute_ctx_max),
         # written in CUDA mode: free is defined as excluding weights, so
         # the backend reports free_excluding_weights_bytes() (vulkan
-        # subtracts its not-yet-resident weights there; torch free
-        # already excludes them). The divisor is the measured effective
+        # weights are resident from load() since Step 7, so free already
+        # excludes them; torch free already excludes them). The divisor
+        # is the measured effective
         # bytes/token when the backend measured one, else the exact
         # kv_bytes_per_token. Backends that cannot report device memory
         # (cpu) fall back to the configured ctx; the fallback is printed,

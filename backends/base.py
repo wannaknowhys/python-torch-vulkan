@@ -71,11 +71,11 @@ def compute_ctx_max(free_excluding_weights_bytes, kv_effective_bytes_per_token):
     # ctx_max = (free_excluding_weights - reserve) // kv_effective, floored.
     # The formula is written in CUDA mode (Phase 6d, Q2): free is DEFINED
     # as excluding weights (the torch convention -- torch weights are
-    # resident after load(), so free_mib() already excludes them). A
-    # backend whose weights are NOT resident yet (vulkan until the Step 7
-    # load/prepare split) normalizes in free_excluding_weights_bytes();
-    # the formula itself has no weights term and does not change when
-    # that normalization disappears. kv_effective is the measured
+    # resident after load(), so free_mib() already excludes them). Vulkan
+    # weights are resident too since the Step 7 load/prepare split, so
+    # no backend needs a normalization in free_excluding_weights_bytes()
+    # anymore; the formula itself has no weights term. kv_effective is
+    # the measured
     # effective bytes/token (KV + intermediates, Phase 6d Q3) on vulkan,
     # or the exact kv_bytes_per_token on torch. May be <= 0 when nothing
     # fits; the caller treats that as a hard fail.
@@ -204,9 +204,10 @@ class Backend(ABC):
     def free_excluding_weights_bytes(self):
         # Device free bytes with weights excluded -- the ctx_max
         # formula's free (Phase 6d, Q2). Torch: free_mib() already
-        # excludes the resident weights. Vulkan (until Step 7): the
-        # weights are still host RAM, so the implementation subtracts
-        # weights_bytes. Raises when the backend cannot report memory.
+        # excludes the resident weights. Vulkan (since Step 7): the
+        # weights are resident from load() (WeightStore), so free
+        # already excludes them and no subtraction is needed.
+        # Raises when the backend cannot report memory.
         raise NotImplementedError(f"{self.name} does not report device memory")
 
     def measure_effective_bytes_per_token(self, ctx_lo=MEASURE_CTX_LO, ctx_hi=MEASURE_CTX_HI):
@@ -287,9 +288,10 @@ class Backend(ABC):
         model so the next task can prefill + prepare again.
 
         The one-off job calls this after each task (the vulkan resident
-        graph and the decode graph each hold a full copy of the weights,
-        so the resident prefill of the next task cannot run while a decode
-        graph is bound). The arena worker does NOT call this between
+        graph's intermediates overlap the decode arena, so the resident
+        prefill of the next task cannot run while a decode graph is
+        bound; the weights themselves are shared via the WeightStore
+        since Step 7). The arena worker does NOT call this between
         tasks -- it prepares once at max ctx and reuses the graph via
         reset(). Torch backends implement this as a no-op."""
         raise NotImplementedError

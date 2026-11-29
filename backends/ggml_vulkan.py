@@ -18,12 +18,15 @@ cache writeback and the GDN conv/state writeback are verbatim. What changed:
     the bound graph for the next task.
 The old CLI (step3-gated-decode-vk.py) is untouched and keeps working.
 
-Memory order (enforced): the resident prefill graph and the decode graph
-each hold a full copy of the weights, so prefill() refuses to run once
-prepare() has bound the decode graph. The job runs prefill() first, then
-prepare(), exactly as run_task did (prefill -> construct -> bind -> feed).
-The arena worker never calls prefill(): it uses the chunked-prefill path
-of core.forward, which steps the prompt through decode_step.
+Memory order (Step 7): the weights live in ONE resident WeightStore,
+bound at load() and shared by the resident prefill graph and the decode
+graph -- neither duplicates them. prefill() still refuses to run once
+prepare() has bound the decode graph (the resident graph's intermediates
+overlap the decode arena). The job runs prefill() first, then prepare(),
+exactly as run_task did (prefill -> construct -> bind -> feed). The arena
+worker never calls prefill(): it uses the chunked-prefill path of
+core.forward, which steps the prompt through decode_step. unprepare()
+frees the decode graph only; the WeightStore persists until close().
 """
 
 from __future__ import annotations
@@ -123,7 +126,7 @@ class DecodeModel:
     the STEERED residual -- exactly as before.
     """
 
-    def __init__(self, vk, ALL, emb, w_final, ctx, steer_layers=(15, 19)):
+    def __init__(self, vk, store, ctx, steer_layers=(15, 19)):
         self.vk = vk
         self.b = vk.base
         self.gctx = self.b.ggml_init(fm.GgmlInitParams(256 * 1024 * 1024, None, True))
@@ -132,40 +135,16 @@ class DecodeModel:
         self.buf = None
         self.graph = None
         self.ctx = ctx
-        self.uploads = []
+        self.uploads = []  # state leaves only (KV / GDN state / steer); weights live in the store
         self.steer_layers = tuple(steer_layers)
-
-        def leaf2d(ne0, ne1, arr_in_out):
-            p = self.b.ggml_new_tensor_2d(self.gctx, fm.GGML_F32, ne0, ne1)
-            self.uploads.append((p, np.ascontiguousarray(arr_in_out.T.astype(np.float32))))
-            return p
-
-        def leaf1d(n, arr):
-            p = self.b.ggml_new_tensor_1d(self.gctx, fm.GGML_F32, n)
-            self.uploads.append((p, np.ascontiguousarray(arr.astype(np.float32))))
-            return p
-
-        self.emb_leaf = self.b.ggml_new_tensor_2d(self.gctx, fm.GGML_F32, fm.HIDDEN, fm.VOCAB)
-        self._emb = np.ascontiguousarray(emb, dtype=np.float32)
-        self.uploads.append((self.emb_leaf, self._emb))
-        self.wf_leaf = leaf1d(fm.HIDDEN, w_final)
+        # Weight leaves come from the shared WeightStore (Step 7): this
+        # graph references them, it does not duplicate them.
+        self.emb_leaf = store.emb_leaf
+        self.wf_leaf = store.wf_leaf
         self.layers = []
-        for li, W in enumerate(ALL):
+        for li, W in enumerate(store.layers):
+            L = dict(W)  # weight leaves (+ _dt/_ssm_a) from the store
             if fm.LAYER_TYPES[li] == "full_attention":
-                L = {
-                    "Aq": leaf2d(fm.HIDDEN, fm.HEADS * fm.HEAD_DIM, W["Wq_Q"]),
-                    "Ag": leaf2d(fm.HIDDEN, fm.HEADS * fm.HEAD_DIM, W["Wq_G"]),
-                    "Ak": leaf2d(fm.HIDDEN, fm.KV_HEADS * fm.HEAD_DIM, W["Wk"]),
-                    "Av": leaf2d(fm.HIDDEN, fm.KV_HEADS * fm.HEAD_DIM, W["Wv"]),
-                    "Ao": leaf2d(fm.HEADS * fm.HEAD_DIM, fm.HIDDEN, W["Wo"]),
-                    "Amlpg": leaf2d(fm.HIDDEN, 3584, W["Wg"]),
-                    "Amlpu": leaf2d(fm.HIDDEN, 3584, W["Wu"]),
-                    "Amlpd": leaf2d(3584, fm.HIDDEN, W["Wd"]),
-                    "Wn_in": leaf1d(fm.HIDDEN, W["w_in"]),
-                    "Wn_post": leaf1d(fm.HIDDEN, W["w_post"]),
-                    "Wn_q": leaf1d(fm.HEAD_DIM, W["w_qn"]),
-                    "Wn_k": leaf1d(fm.HEAD_DIM, W["w_kn"]),
-                }
                 Kc = self.b.ggml_new_tensor_3d(self.gctx, fm.GGML_F32, 256, ctx, 2)
                 Vc = self.b.ggml_new_tensor_3d(self.gctx, fm.GGML_F32, 256, ctx, 2)
                 self.uploads.append((Kc, np.zeros((2, ctx, 256), dtype=np.float32)))
@@ -173,24 +152,6 @@ class DecodeModel:
                 L["Kcache"] = Kc
                 L["Vcache"] = Vc
             else:
-                L = {
-                    "Aqkv": leaf2d(fm.HIDDEN, fm.QKV_DIM, W["Wqkv"]),
-                    "Az": leaf2d(fm.HIDDEN, fm.V_DIM, W["Wz"]),
-                    "Aa": leaf2d(fm.HIDDEN, fm.H_HEADS, W["Wa"]),
-                    "Ab": leaf2d(fm.HIDDEN, fm.H_HEADS, W["Wb"]),
-                    "Aout": leaf2d(fm.V_DIM, fm.HIDDEN, W["Wout"]),
-                    "Amlpg": leaf2d(fm.HIDDEN, 3584, W["Wg"]),
-                    "Amlpu": leaf2d(fm.HIDDEN, 3584, W["Wu"]),
-                    "Amlpd": leaf2d(3584, fm.HIDDEN, W["Wd"]),
-                    "Wn_in": leaf1d(fm.HIDDEN, W["w_in"]),
-                    "Wn_post": leaf1d(fm.HIDDEN, W["w_post"]),
-                    "Wn_gdn": leaf1d(fm.S, W["w_gdn"]),
-                    "_dt": W["dt_bias"],
-                    "_ssm_a": W["ssm_a"],
-                }
-                p = self.b.ggml_new_tensor_2d(self.gctx, fm.GGML_F32, fm.D_CONV, fm.QKV_DIM)
-                self.uploads.append((p, np.ascontiguousarray(W["Wconv"].astype(np.float32))))
-                L["Aconv"] = p
                 cs = self.b.ggml_new_tensor_3d(self.gctx, fm.GGML_F32, fm.D_CONV - 1, fm.QKV_DIM, 1)
                 st = self.b.ggml_new_tensor_4d(self.gctx, fm.GGML_F32, fm.S, fm.S, fm.H_HEADS, 1)
                 self.uploads.append((cs, np.zeros((fm.QKV_DIM, fm.D_CONV - 1), dtype=np.float32)))
@@ -198,9 +159,12 @@ class DecodeModel:
                 L["conv_states"] = cs
                 L["state"] = st
             self.layers.append(L)
-        self.weight_bytes = sum(int(a.nbytes) for _, a in self.uploads)
+        # Decode arena bytes (KV + GDN state + steer), NOT weights: the
+        # weights live in the store's buffer. (Was `weight_bytes` before
+        # the Step 7 split, when this ctx held the weights too.)
+        self.arena_bytes = sum(int(a.nbytes) for _, a in self.uploads)
         self.conv_hist = {li: np.zeros((fm.QKV_DIM, fm.D_CONV - 1), dtype=np.float32)
-                          for li in range(len(ALL)) if fm.LAYER_TYPES[li] == "linear_attention"}
+                          for li in range(len(store.layers)) if fm.LAYER_TYPES[li] == "linear_attention"}
         # Steer leaves: one host-updatable (1024,) F32 leaf per steered
         # layer, uploaded as zeros; the job sets them per step via
         # set_steer() (tensor_set, like ids_leaf/pos/mask).
@@ -391,9 +355,7 @@ class VulkanBackend(Backend):
     def __init__(self):
         self._fm = None
         self._vk = None
-        self._ALL = None
-        self._emb = None
-        self._w_final = None
+        self._store: fm.WeightStore | None = None
         self._dec: DecodeModel | None = None
         self._ctx: int | None = None
         self._pending_steer: dict[int, np.ndarray | None] = {}
@@ -413,7 +375,6 @@ class VulkanBackend(Backend):
         self.vocab_size = fm.VOCAB
         ALL, emb, w_final, layer_types, text_params = fm.load_all_weights()
         fm.LAYER_TYPES = layer_types
-        self._ALL, self._emb, self._w_final = ALL, emb, w_final
         # Phase 6c: weight bytes are the loaded F32 text weights
         # (text_params is asserted == 752393024 inside load_all_weights).
         # DecodeModel.weight_bytes must NOT be used here: it also counts
@@ -424,6 +385,19 @@ class VulkanBackend(Backend):
         print(f"[vulkan] {self._vk.device_desc} free_MiB={self._vk.free_mib()[0]:.0f} "
               f"ggml={self._vk.ggml_version} text_params={text_params}", flush=True)
         print("[vulkan] weights_bytes=%d kv_bytes_per_token=%d" % (self._weights_bytes, self._kv_bytes_per_token), flush=True)
+        # Step 7: weights are resident from load(). The WeightStore owns
+        # the weight leaves in VRAM; DecodeModel / ResidentFullModel build
+        # their graphs against it (no duplication, no re-upload).
+        free_pre, _ = self._vk.free_mib()
+        self._store = fm.WeightStore(self._vk, ALL, emb, w_final)
+        self._store.bind()
+        free_post, _ = self._vk.free_mib()
+        assert self._store.weight_bytes + self._store.dt_ssm_bytes == self._weights_bytes, (
+            f"WeightStore weight_bytes {self._store.weight_bytes} + dt_ssm "
+            f"{self._store.dt_ssm_bytes} != text_params*4 {self._weights_bytes}")
+        print(f"[vulkan] weightstore: weight_MiB={self._store.weight_bytes / 1048576:.1f} "
+              f"free_before={free_pre:.0f} free_after={free_post:.0f} "
+              f"free_delta={free_pre - free_post:.1f} MiB", flush=True)
 
     @property
     def prepared_ctx(self) -> int | None:
@@ -442,13 +416,13 @@ class VulkanBackend(Backend):
         return self._weights_bytes
 
     def free_excluding_weights_bytes(self):
-        # Phase 6d, Q2: weights are host RAM until bind, so the
-        # formula's free (defined as excluding weights) is free
-        # minus weights. After the Step 7 load/prepare split the
-        # weights are resident from load() and this subtraction
-        # disappears; the formula does not change.
+        # Step 7, Q2: weights are resident from load() (WeightStore), so
+        # free already excludes them -- no subtraction. The formula
+        # (backends.base.compute_ctx_max) is unchanged; the reserve is
+        # still max(512 MiB, 10% of free_excl). See
+        # p7-apply/LOAD-PREPARE-DESIGN.md for the reserve arithmetic.
         free_mib, _total_mib = self.free_mib()
-        return int(free_mib * 1048576) - int(self.weights_bytes)
+        return int(free_mib * 1048576)
 
     def measure_effective_bytes_per_token(self, ctx_lo=MEASURE_CTX_LO, ctx_hi=MEASURE_CTX_HI):
         # Differential measurement (Phase 6d, Q3): bind at two ctx
@@ -538,19 +512,22 @@ class VulkanBackend(Backend):
     def prefill(self, prompt_ids: list[int]) -> PrefillResult:
         """Resident full-prompt forward (fm.ResidentFullModel).
 
-        Must run BEFORE prepare(): the resident graph and the decode graph
-        each hold a full copy of the weights, so they must never be alive
-        at the same time on the 590. The chunked-prefill path (core.forward)
-        does not call this -- it steps the prompt through decode_step.
+        Must run BEFORE prepare(): the resident graph's intermediates (~1.9
+        GiB at T=336) overlap the decode arena, so the two graphs must
+        never be alive at the same time on the 590. (Before Step 7 the
+        reason was weight duplication; since Step 7 the weights are
+        SHARED via the WeightStore, and only the intermediates overlap.)
+        The chunked-prefill path (core.forward) does not call this -- it
+        steps the prompt through decode_step.
         """
         if self._dec is not None:
             raise RuntimeError(
-                "vulkan prefill() after prepare(): the resident graph and "
-                "the decode graph each hold the weights -- run prefill "
+                "vulkan prefill() after prepare(): the resident graph's "
+                "intermediates overlap the decode arena -- run prefill "
                 "before prepare, or use chunked prefill (core.forward).")
         fm = self._fm
         t0 = time.perf_counter()
-        res = fm.ResidentFullModel(self._vk, self._ALL, self._emb, self._w_final)
+        res = fm.ResidentFullModel(self._vk, self._store)
         res.bind(len(prompt_ids))
         print(f"[prefill] bind_ms={(time.perf_counter() - t0) * 1e3:.0f} nodes={res.n_nodes} "
               f"weight_MiB={res.weight_bytes / 1048576:.1f}", flush=True)
@@ -575,7 +552,7 @@ class VulkanBackend(Backend):
             self._dec.close()
             self._dec = None
         t0 = time.perf_counter()
-        self._dec = DecodeModel(self._vk, self._ALL, self._emb, self._w_final,
+        self._dec = DecodeModel(self._vk, self._store,
                                 int(ctx), steer_layers=self.steer_layers)
         self._dec.bind()
         self._ctx = int(ctx)
@@ -585,7 +562,8 @@ class VulkanBackend(Backend):
         self._pending_steer = {}
         free1, _ = self._vk.free_mib()
         print(f"[decode] bind_ms={(time.perf_counter() - t0) * 1e3:.0f} alloc_ms={self._dec.alloc_ms:.0f} "
-              f"nodes={self._dec.n_nodes} weight_MiB={self._dec.weight_bytes / 1048576:.1f} "
+              f"nodes={self._dec.n_nodes} weight_MiB={self._store.weight_bytes / 1048576:.1f} "
+              f"arena_MiB={self._dec.arena_bytes / 1048576:.1f} "
               f"free_after={free1:.0f}", flush=True)
 
     def decode_step(self, tok_id: int, pos: int) -> StepResult:
@@ -630,6 +608,9 @@ class VulkanBackend(Backend):
         if self._dec is not None:
             self._dec.close()
             self._dec = None
+        if self._store is not None:
+            self._store.close()
+            self._store = None
         # The GgmlVk backend itself is process-lifetime (as in the old
         # scripts, which just exited); the graphs above hold the memory
         # that matters and are freed here.
