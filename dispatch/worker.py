@@ -302,8 +302,16 @@ class Worker:
             self._ctxs[job] = runner.prepare(self.backend_name, BACKEND_DIR)
         return self._ctxs[job]
 
-    def run_task_row(self, row: dict[str, Any]) -> str:
-        """Run one supervisor-assigned row; returns the result path."""
+    def run_task_row(
+        self, row: dict[str, Any]
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Run one supervisor-assigned row.
+
+        Returns (result path, TaskState dict). The state is the job's
+        updated task_state from the summary (or None if the job did
+        not report one); serve() sends it back to the supervisor with
+        the done outcome.
+        """
         run = row["run"]
         job = str(run.get("job", "gated"))
         runner = self._runners.get(job)
@@ -330,6 +338,12 @@ class Worker:
         note = row.get("fallback_note")
         if note:
             args.placement_note = str(note)
+        # Phase 6e: TaskState rides on the row as an opaque JSON dict
+        # (the supervisor never reads its fields -- guard rule 7); the
+        # worker passes it through on args, following the
+        # placement_note pattern. The job deserializes it, updates it,
+        # and returns it in the summary.
+        args.task_state = row.get("task_state")
         row_data, prompt_ids = runner.load_row(ctx, args, task_id)
         # Claim-time decline (Phase 6d fallback -- dispatch-time placement
         # is primary): the supervisor places by max_new alone when the
@@ -345,10 +359,10 @@ class Worker:
                 required_ctx=required_ctx,
                 ctx_max=int(ctx_max),
             )
-        _summary, result_path = runner.run(
+        summary, result_path = runner.run(
             ctx, self.backend, row_data, task_id, prompt_ids, args
         )
-        return str(result_path)
+        return str(result_path), summary.get("task_state")
 
 
     # -- main loop ----------------------------------------------------------
@@ -404,12 +418,14 @@ class Worker:
                 flush=True,
             )
             try:
-                result_path = self.run_task_row(row)
+                result_path, task_state = self.run_task_row(row)
                 outcome: dict[str, Any] = {
                     "type": "done",
                     "row_id": row["id"],
                     "result_path": result_path,
                 }
+                if task_state is not None:
+                    outcome["task_state"] = task_state
                 n_done += 1
                 ok = True
             except _RowDeclined as exc:

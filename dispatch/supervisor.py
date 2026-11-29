@@ -473,6 +473,12 @@ class Supervisor:
                 if row is not None and row["status"] == "running":
                     row["status"] = "done"
                     row["result_path"] = msg.get("result_path")
+                    # Phase 6e: the worker reports the task's final
+                    # TaskState back with the result. It is stored
+                    # opaquely (a JSON dict); the supervisor never
+                    # reads its fields (guard rule 7).
+                    if msg.get("task_state") is not None:
+                        row["task_state"] = msg["task_state"]
                     self._completed += 1
                     print(
                         f"[supervisor] row {row['id']} ({row['task_id']}) done "
@@ -560,6 +566,12 @@ class Supervisor:
                 "exit": str(r.get("exit", "recover")),
                 "backend": backend,
                 "run": dict(r.get("run") or {}),
+                # Phase 6e: the generator attaches a fresh TaskState to
+                # the row; carry the opaque JSON dict through (the
+                # supervisor never reads its fields -- guard rule 7).
+                # Without this the state is dropped at enqueue and the
+                # supervisor holds nothing until the worker reports back.
+                "task_state": r.get("task_state"),
                 "status": "queued",
                 "worker": None,
                 "attempts": 0,
@@ -790,6 +802,15 @@ class Supervisor:
             ],
             "completed": self._completed,
             "failed": self._failed,
+            # Phase 6e: the TaskStates the supervisor currently holds
+            # (opaque JSON dicts, keyed by row id). Empty after a
+            # supervisor restart -- the queue and its states live only
+            # in this process's memory (Q3).
+            "task_states": {
+                r["id"]: r["task_state"]
+                for r in self._rows.values()
+                if r.get("task_state") is not None
+            },
         }
 
 
