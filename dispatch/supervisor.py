@@ -1,15 +1,24 @@
-"""In-memory supervisor (Step 6 Phase 3, design section 8.6).
+"""In-memory supervisor (Step 6 Phase 6d, design section 8.6).
 
-One supervisor process holds the queues (one per pool) and supervises one
-worker subprocess per device. Workers are children: they talk to the
-supervisor over a localhost TCP socket (JSON lines, one message per line)
-and NEVER open the SQLite queue file or any shared queue state (guard
-rule 10). The supervisor never touches a GPU or a model; it only holds
-queues, pairs tasks to workers, and restarts dead workers.
+One supervisor process holds ONE global queue and supervises one worker
+subprocess per device. Workers are children: they talk to the supervisor
+over a localhost TCP socket (JSON lines, one message per line) and NEVER
+open the SQLite queue file or any shared queue state (guard rule 10).
+The supervisor never touches a GPU or a model; it only holds the queue,
+pairs tasks to workers, and restarts dead workers.
+
+Phase 6d removed pools: there is one global queue, not one queue per
+pool. A row carries a hard "backend" field (from the generator's
+Cartesian product); a worker may run a row only when the row's backend
+matches its own backend or is in its accepted-backends list (given at
+spawn via --accept; default: its own backend only). Cross-backend
+backup is per-worker acceptance now, not pool membership: e.g. the CPU
+worker accepts [cpu, cuda] so CPU can back up CUDA.
 
 Protocol (each message is one JSON object, one line):
   worker -> supervisor:
-    {"type": "hello", "worker_id", "backend", "pool", "ctx_max"}
+    {"type": "hello", "worker_id", "backend", "ctx_max",
+     "effective_bytes_per_token"}
         register; reply {"type": "welcome"}.
     {"type": "ready"}
         ask for work; reply {"type": "task", "row": {...}} (the row is
@@ -18,32 +27,54 @@ Protocol (each message is one JSON object, one line):
     {"type": "done", "row_id", "result_path"} /
     {"type": "failed", "row_id", "error"}
         report the outcome; reply {"type": "ack"}.
+    {"type": "decline", "row_id", "reason", "ctx_max", "required_ctx"}
+        claim-time decline (the row does not fit this worker's ctx_max):
+        the row is requeued, the decline is recorded in declined_by,
+        no failure is marked and no attempt is burned; reply {"type": "ack"}.
+    {"type": "ctx_max", "ctx_max"}
+        the worker re-probed after an OOM and reports its new ctx_max;
+        reply {"type": "ack"}.
   client -> supervisor (one-shot connections, e.g. jobs/supervisor_client.py):
     {"type": "enqueue", "rows": [...]} -> {"type": "enqueued", "ids": [...]}
     {"type": "status"} -> {"type": "status", "workers": [...],
-                           "queues": {...}, "running": [...],
+                           "queue": n, "running": [...],
                            "completed": n, "failed": n}
     {"type": "shutdown"} -> {"type": "bye"} (the supervisor exits).
 
 Row dict (in-memory only): id, suite, task_id, strategy, exit,
-backend_hint, run, pool, status (queued/running/done/failed), worker,
-attempts, result_path, error, declined_by (worker ids that cannot fit it).
+backend, run, status (queued/running/done/failed), worker,
+attempts, result_path, error, declined_by (list of {worker_id, reason,
+ctx_max, required_ctx, time}), first_declined_at, fallback (None or
+the applied stage), fallback_note (placement-fallback history, copied
+into the task summary).
 
 Placement is dispatch-time: the supervisor knows every worker's ctx_max
-and pairs tasks to workers by required ctx (Phase 6d refines this with
-per-task prompt lengths; rows do not carry prompt_len yet, so the Phase 3
-check uses max_new as a lower bound -- a task whose max_new alone exceeds
-a worker's ctx_max can never fit there). Claim-time decline is only a
-fallback for a worker that finds a row un-runnable.
+(hello + ctx_max updates, with the measured effective bytes/token from
+Phase 6d) and pairs tasks to workers by required ctx (prompt length +
+max_new when the run carries a prompt length, else max_new as a lower
+bound). A row that cannot fit a worker is declined for that worker and
+stays queued; the decline records worker id + reason + ctx_max at the
+time. Claim-time decline is only a fallback for a worker that finds a
+row un-runnable after loading it.
+
+Fallbacks: a row declined by every connected worker that accepts its
+backend, with the first decline older than FALLBACK_GRACE_S (a late
+worker may still arrive and take it), is placed via fallbacks in order:
+chunked prefill (set the run's u_batch), then reduce max_new (halve,
+down to FALLBACK_MIN_MAX_NEW). Each fallback clears declined_by and
+requeues the row; the note is recorded on the row and copied into the
+task summary. When max_new cannot be reduced further, the row is marked
+failed with the reason -- the declines themselves never fail a row.
 
 Failure handling: a worker death is known the moment its socket closes
-(EOF) -- its in-flight row is requeued to the FRONT of its pool queue
+(EOF) -- its in-flight row is requeued to the FRONT of the global queue
 immediately (attempts + 1) and the worker is restarted (same spec, 2 s
 delay, max 3 restarts per supervisor run -- a poison-loop guard). The
 1-hour stale-claim timeout is retired entirely. A supervisor crash loses
 the queue (pure memory, design Q3): re-enqueue from the generator
 (deterministic, cheap); in-flight tasks restart from scratch.
 """
+
 
 from __future__ import annotations
 
@@ -65,6 +96,8 @@ MAX_RESTARTS = 3  # per worker per supervisor run (poison-loop guard)
 RESTART_DELAY_S = 2.0
 ACCEPT_TIMEOUT_S = 0.5
 SHUTDOWN_WAIT_S = 10.0
+FALLBACK_GRACE_S = 60.0  # wait after the first decline before fallbacks, so a late worker can still take the row
+FALLBACK_MIN_MAX_NEW = 256  # reducing max_new below this is meaningless; the row fails instead
 
 
 class Supervisor:
@@ -95,7 +128,7 @@ class Supervisor:
         self.research_dir = Path(research_dir)
         self.drain = drain
         self._lock = threading.Lock()
-        self._queues: dict[str, deque[dict[str, Any]]] = {}
+        self._queue: deque[dict[str, Any]] = deque()
         self._workers: dict[str, dict[str, Any]] = {}
         self._rows: dict[int, dict[str, Any]] = {}
         self._next_id = 1
@@ -214,7 +247,6 @@ class Supervisor:
             sys.executable, "-m", "dispatch.worker",
             "--worker-id", worker_id,
             "--backend", spec["backend"],
-            "--pool", spec["pool"],
             "--supervisor-host", self.host,
             "--supervisor-port", str(self.port),
             "--ctx", str(self.ctx),
@@ -233,9 +265,10 @@ class Supervisor:
             info = self._workers.setdefault(worker_id, {"spec": spec})
             info["proc"] = proc
             info["pid"] = proc.pid
+        backend = spec["backend"]
         print(
             f"[supervisor] spawned worker {worker_id} "
-            f"(backend={spec['backend']} pool={spec['pool']} pid={proc.pid})",
+            f"(backend={backend} pid={proc.pid})",
             flush=True,
         )
 
@@ -257,29 +290,41 @@ class Supervisor:
                     flush=True,
                 )
                 return None
+            backend = str(msg.get("backend", ""))
             info = self._workers.setdefault(
                 worker_id,
                 {"spec": {
                     "worker_id": worker_id,
-                    "backend": str(msg.get("backend", "")),
-                    "pool": str(msg.get("pool", "default")),
+                    "backend": backend,
+                    "accepted_backends": [backend],
                 }},
             )
             info["worker_id"] = worker_id
             info["conn"] = conn
-            info["backend"] = str(msg.get("backend", ""))
-            info["pool"] = str(msg.get("pool", "default"))
+            info["backend"] = backend
+            # Accepted backends come from the spawn spec (run.py --accept);
+            # a hand-started worker accepts its own backend only.
+            spec = info.get("spec") or {}
+            accepted = spec.get("accepted_backends") or [backend]
+            info["accepted_backends"] = list(accepted)
             info["ctx_max"] = int(msg.get("ctx_max", 0))
+            rate = msg.get("effective_bytes_per_token")
+            info["effective_bytes_per_token"] = int(rate) if rate is not None else None
             info["connected"] = True
             info["busy"] = False
             info["current_row_id"] = None
+        be = info["backend"]
+        acc = info["accepted_backends"]
+        cx = info["ctx_max"]
+        eff = info["effective_bytes_per_token"]
         print(
             f"[supervisor] worker {worker_id} connected "
-            f"(backend={info['backend']} pool={info['pool']} "
-            f"ctx_max={info['ctx_max']})",
+            f"(backend={be} accepts={acc} "
+            f"ctx_max={cx} effective_bytes_per_token={eff})",
             flush=True,
         )
         return worker_id
+
 
     def _worker_died(self, worker_id: str) -> None:
         """EOF on a worker's connection: requeue its row, restart it."""
@@ -295,10 +340,12 @@ class Supervisor:
                 if row is not None and row["status"] == "running":
                     row["attempts"] += 1
                     self._requeue_front(row)
+                    task_id = row["task_id"]
+                    attempts = row["attempts"]
                     print(
                         f"[supervisor] worker {worker_id} died mid-row "
-                        f"{row_id} ({row['task_id']}); requeued to front of "
-                        f"{row['pool']} (attempts={row['attempts']})",
+                        f"{row_id} ({task_id}); requeued to front "
+                        f"(attempts={attempts})",
                         flush=True,
                     )
                 info["current_row_id"] = None
@@ -320,8 +367,8 @@ class Supervisor:
             else:
                 print(
                     f"[supervisor] worker {worker_id} will NOT be restarted "
-                    f"(restarts={restarts}, max={MAX_RESTARTS}); its pool "
-                    f"keeps the rows",
+                    f"(restarts={restarts}, max={MAX_RESTARTS}); its rows "
+                    f"stay queued",
                     flush=True,
                 )
 
@@ -402,16 +449,22 @@ class Supervisor:
                     return {"type": "shutdown"}
                 row = self._pick_row(info)
                 if row is None:
+                    self._apply_fallbacks_locked()
                     return {"type": "wait"}
                 row["status"] = "running"
                 row["worker"] = worker_id
                 info["busy"] = True
                 info["current_row_id"] = row["id"]
+                row_id = row["id"]
+                row_task = row["task_id"]
+                row_strategy = row["strategy"]
+                row_backend = row["backend"]
+                row_attempts = row["attempts"]
                 print(
-                    f"[supervisor] row {row['id']} ({row['task_id']}, "
-                    f"strategy={row['strategy']}, "
-                    f"backend_hint={row['backend_hint']}) -> {worker_id} "
-                    f"(attempts={row['attempts']})",
+                    f"[supervisor] row {row_id} ({row_task}, "
+                    f"strategy={row_strategy}, "
+                    f"backend={row_backend}) -> {worker_id} "
+                    f"(attempts={row_attempts})",
                     flush=True,
                 )
                 return {"type": "task", "row": row}
@@ -443,6 +496,32 @@ class Supervisor:
                 info["busy"] = False
                 info["current_row_id"] = None
                 return {"type": "ack"}
+            if mtype == "decline":
+                row = self._rows.get(int(msg["row_id"]))
+                if row is not None and row["status"] == "running" and row.get("worker") == worker_id:
+                    self._record_decline(row, worker_id, str(msg.get("reason", "does not fit")),
+                                         int(msg.get("ctx_max", info.get("ctx_max", 0))),
+                                         int(msg.get("required_ctx", 0)))
+                    row_id = row["id"]
+                    row_task = row["task_id"]
+                    row_attempts = row["attempts"]
+                    row["status"] = "queued"
+                    row["worker"] = None
+                    self._requeue_front(row)
+                    print(
+                        f"[supervisor] row {row_id} ({row_task}) declined by {worker_id}; "
+                        f"requeued (attempts={row_attempts})",
+                        flush=True,
+                    )
+                    self._apply_fallbacks_locked()
+                info["busy"] = False
+                info["current_row_id"] = None
+                return {"type": "ack"}
+            if mtype == "ctx_max":
+                new_ctx_max = int(msg.get("ctx_max", 0))
+                info["ctx_max"] = new_ctx_max
+                print(f"[supervisor] worker {worker_id} re-probed: ctx_max={new_ctx_max}", flush=True)
+                return {"type": "ack"}
             print(f"[supervisor] unknown message from {worker_id}: {mtype!r}", flush=True)
             return {"type": "ack"}
 
@@ -464,83 +543,91 @@ class Supervisor:
     # -- queues / placement -------------------------------------------------
 
     def _enqueue_locked(self, rows: list[dict[str, Any]]) -> list[int]:
-        """Assign ids + pools and append rows. Caller holds the lock."""
+        """Assign ids and append rows to the global queue. Caller holds the lock."""
         ids: list[int] = []
-        known_pools = {s["pool"] for s in self._worker_specs}
+        accepted_by_any: set[str] = set()
+        for spec in self._worker_specs:
+            accepted_by_any.update(spec.get("accepted_backends") or [spec["backend"]])
+        for info in self._workers.values():
+            accepted_by_any.update(info.get("accepted_backends") or [])
         for r in rows:
+            backend = str(r.get("backend") or r.get("backend_hint") or "")
             row = {
                 "id": self._next_id,
                 "suite": str(r.get("suite", "")),
                 "task_id": str(r.get("task_id", "")),
                 "strategy": str(r.get("strategy", "")),
                 "exit": str(r.get("exit", "recover")),
-                "backend_hint": str(r.get("backend_hint", "")),
+                "backend": backend,
                 "run": dict(r.get("run") or {}),
-                "pool": self._pool_for_row(r),
                 "status": "queued",
                 "worker": None,
                 "attempts": 0,
                 "result_path": None,
                 "error": None,
                 "declined_by": [],
+                "first_declined_at": None,
+                "fallback": None,
+                "fallback_note": None,
             }
             self._next_id += 1
             self._rows[row["id"]] = row
-            self._queues.setdefault(row["pool"], deque()).append(row)
+            self._queue.append(row)
             ids.append(row["id"])
-            if row["pool"] not in known_pools:
-                # Phase 6a: a row in a pool with no worker would sit queued
-                # forever; say so loudly at enqueue time instead of silently.
+            if not backend:
+                row_id = row["id"]
+                row_task = row["task_id"]
                 print(
-                    "[supervisor] WARNING: row %s (%s) is in pool %r, "
-                    "which has no worker in --workers; it will stay "
-                    "queued until a worker of that pool connects"
-                    % (row["id"], row["task_id"], row["pool"]),
+                    f"[supervisor] WARNING: row {row_id} ({row_task}) has no backend field; "
+                    "it will stay queued until a worker is offered it by hand",
+                    flush=True,
+                )
+            elif backend not in accepted_by_any:
+                # Phase 6d: a row whose backend no worker accepts would sit
+                # queued forever; say so loudly at enqueue time instead of
+                # silently.
+                row_id = row["id"]
+                row_task = row["task_id"]
+                print(
+                    f"[supervisor] WARNING: row {row_id} ({row_task}) has backend {backend!r}, "
+                    f"which no worker accepts; it will stay queued until a worker accepting {backend} connects",
                     flush=True,
                 )
         return ids
 
-    def _pool_for_row(self, r: dict[str, Any]) -> str:
-        """A row's pool: explicit, else its backend_hint's pool, else default."""
-        if r.get("pool"):
-            return str(r["pool"])
-        hint = str(r.get("backend_hint", ""))
-        if hint:
-            for info in self._workers.values():
-                if info.get("backend") == hint:
-                    return str(info.get("pool", "default"))
-            for spec in self._worker_specs:  # workers may not have connected yet
-                if spec["backend"] == hint:
-                    return spec["pool"]
-        return "default"
 
     def _pick_row(self, w: dict[str, Any]) -> dict[str, Any] | None:
-        """Oldest fitting row in the worker's pool: backend match first,
-        then within-pool stealing. Caller holds the lock."""
-        q = self._queues.get(w["pool"])
-        if not q:
-            return None
-        for row in q:
-            if (
-                row["backend_hint"] == w["backend"]
-                and w["worker_id"] not in row["declined_by"]
-                and self._fits(row, w)
-            ):
-                q.remove(row)
+        """Oldest fitting row in the global queue: exact backend match
+        first, then accepted-backend backup. Caller holds the lock."""
+        wid = w["worker_id"]
+        ctx_max = int(w.get("ctx_max", 0))
+        backend = w["backend"]
+        accepted = list(w.get("accepted_backends") or [backend])
+        for row in list(self._queue):
+            if row["backend"] != backend:
+                continue
+            if self._declined_by(row, wid, ctx_max):
+                continue
+            if self._fits(row, w):
+                self._queue.remove(row)
                 return row
-        for row in q:
-            if (
-                w["worker_id"] not in row["declined_by"]
-                and self._fits(row, w)
-            ):
-                q.remove(row)
+        for row in list(self._queue):
+            if row["backend"] == backend:
+                continue
+            if row["backend"] not in accepted:
+                continue
+            if self._declined_by(row, wid, ctx_max):
+                continue
+            if self._fits(row, w):
+                self._queue.remove(row)
                 return row
         return None
 
     def _fits(self, row: dict[str, Any], w: dict[str, Any]) -> bool:
-        """Dispatch-time ctx check (Phase 3: max_new as the lower bound --
-        rows do not carry prompt_len yet; Phase 6d refines this). A row
-        that cannot fit is declined for this worker and stays queued."""
+        """Dispatch-time ctx check (Phase 6d): required ctx is prompt_len
+        + max_new when the run carries a prompt length, else max_new as
+        a lower bound. A row that cannot fit is declined for this worker
+        (recorded in declined_by with reason + ctx_max) and stays queued."""
         run = row["run"]
         max_new = run.get("max_new") or 2048
         prompt_len = run.get("prompt_len")
@@ -548,23 +635,137 @@ class Supervisor:
             required = int(prompt_len) + int(max_new)
         else:
             required = int(max_new)
-        if required > int(w.get("ctx_max", 0)):
-            if w["worker_id"] not in row["declined_by"]:
-                row["declined_by"].append(w["worker_id"])
-                print(
-                    f"[supervisor] row {row['id']} ({row['task_id']}) does "
-                    f"not fit {w['worker_id']} (needs ctx>={required}, "
-                    f"ctx_max={w.get('ctx_max')}); declined",
-                    flush=True,
-                )
+        ctx_max = int(w.get("ctx_max", 0))
+        if required > ctx_max:
+            reason = f"required ctx {required} > ctx_max {ctx_max}"
+            self._record_decline(row, w["worker_id"], reason, ctx_max, required)
+            row_id = row["id"]
+            row_task = row["task_id"]
+            wid = w["worker_id"]
+            print(f"[supervisor] row {row_id} ({row_task}) does not fit {wid} ({reason}); declined", flush=True)
             return False
         return True
 
+    def _record_decline(self, row: dict[str, Any], worker_id: str, reason: str,
+                        ctx_max: int, required_ctx: int) -> None:
+        """Append (or refresh) a decline entry. Caller holds the lock."""
+        now = time.time()
+        for entry in row["declined_by"]:
+            if entry["worker_id"] == worker_id:
+                entry["reason"] = reason
+                entry["ctx_max"] = int(ctx_max)
+                entry["required_ctx"] = int(required_ctx)
+                entry["time"] = now
+                break
+        else:
+            row["declined_by"].append({
+                "worker_id": worker_id,
+                "reason": reason,
+                "ctx_max": int(ctx_max),
+                "required_ctx": int(required_ctx),
+                "time": now,
+            })
+        if row.get("first_declined_at") is None:
+            row["first_declined_at"] = now
+
+    def _declined_by(self, row: dict[str, Any], worker_id: str, ctx_max: int) -> bool:
+        """True when the worker's decline still stands: it declined the
+        row at a ctx_max at least as large as its current one. A worker
+        whose ctx_max GREW since the decline (re-probe, restart) is
+        offered the row again."""
+        for entry in row["declined_by"]:
+            if entry["worker_id"] == worker_id and int(entry["ctx_max"]) >= int(ctx_max):
+                return True
+        return False
+
+    def _accepting_workers(self, backend: str) -> list[dict[str, Any]]:
+        """Connected workers that accept this backend. Caller holds the lock."""
+        out = []
+        for info in self._workers.values():
+            if not info.get("connected"):
+                continue
+            accepted = info.get("accepted_backends") or [info.get("backend")]
+            if backend in accepted:
+                out.append(info)
+        return out
+
+    def _apply_fallbacks_locked(self) -> None:
+        """Placement fallbacks for rows no connected accepting worker can
+        fit. Caller holds the lock. A row becomes eligible when every
+        connected worker accepting its backend has a standing decline
+        AND the first decline is older than FALLBACK_GRACE_S (a late
+        worker may still arrive and take it). Fallback order: chunked
+        prefill, then reduce max_new; exhausted rows fail with the
+        reason (the declines themselves never fail a row)."""
+        now = time.time()
+        for row in list(self._queue):
+            if row["status"] != "queued":
+                continue
+            accepting = self._accepting_workers(row["backend"])
+            if not accepting:
+                continue
+            if any(not self._declined_by(row, info["worker_id"], int(info.get("ctx_max", 0))) for info in accepting):
+                continue
+            first = row.get("first_declined_at")
+            if first is None or now - float(first) < FALLBACK_GRACE_S:
+                continue
+            self._apply_fallback_locked(row)
+
+    def _apply_fallback_locked(self, row: dict[str, Any]) -> None:
+        """One fallback stage for an unplaceable row. Caller holds the lock."""
+        stage = row.get("fallback")
+        run = row["run"]
+        declines = "; ".join(
+            f"{d['worker_id']} (required ctx {d['required_ctx']} > ctx_max {d['ctx_max']})"
+            for d in row["declined_by"]
+        )
+        row_id = row["id"]
+        row_task = row["task_id"]
+        if stage is None:
+            run["u_batch"] = int(self.u_batch)
+            row["fallback"] = "chunked-prefill"
+            note = f"placement fallback: chunked prefill (u_batch={self.u_batch}) after decline by {declines}"
+            self._note_fallback(row, note)
+            print(f"[supervisor] row {row_id} ({row_task}): {note}; requeued", flush=True)
+        else:
+            old_max_new = int(run.get("max_new") or 2048)
+            if old_max_new <= FALLBACK_MIN_MAX_NEW:
+                self._fail_unplaceable(row, declines)
+                return
+            new_max_new = max(old_max_new // 2, FALLBACK_MIN_MAX_NEW)
+            run["max_new"] = new_max_new
+            row["fallback"] = "reduced-max-new"
+            note = f"placement fallback: max_new {old_max_new}->{new_max_new} after decline by {declines}"
+            self._note_fallback(row, note)
+            print(f"[supervisor] row {row_id} ({row_task}): {note}; requeued", flush=True)
+        row["declined_by"] = []
+        row["first_declined_at"] = None
+        self._queue.remove(row)
+        self._queue.appendleft(row)
+
+    def _note_fallback(self, row: dict[str, Any], note: str) -> None:
+        """Accumulate the fallback note; the worker copies it into the summary."""
+        prev = row.get("fallback_note")
+        row["fallback_note"] = (prev + "; " + note) if prev else note
+
+    def _fail_unplaceable(self, row: dict[str, Any], declines: str) -> None:
+        """No worker can fit the row even after fallbacks: mark failed."""
+        if row in self._queue:
+            self._queue.remove(row)
+        row["status"] = "failed"
+        row["error"] = f"no worker can fit this row after placement fallbacks ({row.get('fallback_note')}); declines: {declines}"
+        self._failed += 1
+        row_id = row["id"]
+        row_task = row["task_id"]
+        err = row["error"]
+        print(f"[supervisor] row {row_id} ({row_task}) FAILED: {err[:200]} (failed={self._failed})", flush=True)
+
+
     def _requeue_front(self, row: dict[str, Any]) -> None:
-        """Return a row to the FRONT of its pool queue. Caller holds the lock."""
+        """Return a row to the FRONT of the global queue. Caller holds the lock."""
         row["status"] = "queued"
         row["worker"] = None
-        self._queues.setdefault(row["pool"], deque()).appendleft(row)
+        self._queue.appendleft(row)
 
     def _status_locked(self) -> dict[str, Any]:
         """Snapshot for the status message. Caller holds the lock."""
@@ -573,8 +774,9 @@ class Supervisor:
                 {
                     "worker_id": wid,
                     "backend": info.get("backend"),
-                    "pool": info.get("pool"),
+                    "accepted_backends": list(info.get("accepted_backends") or []),
                     "ctx_max": info.get("ctx_max"),
+                    "effective_bytes_per_token": info.get("effective_bytes_per_token"),
                     "connected": bool(info.get("connected")),
                     "busy": bool(info.get("busy")),
                     "current_row_id": info.get("current_row_id"),
@@ -582,7 +784,7 @@ class Supervisor:
                 }
                 for wid, info in sorted(self._workers.items())
             ],
-            "queues": {pool: len(q) for pool, q in sorted(self._queues.items())},
+            "queue": len(self._queue),
             "running": [
                 r["id"] for r in self._rows.values() if r["status"] == "running"
             ],
@@ -590,11 +792,12 @@ class Supervisor:
             "failed": self._failed,
         }
 
+
     def _drain_ready(self) -> bool:
         """--drain: at least one row finished, queues empty, no worker busy."""
         with self._lock:
             if self._completed + self._failed == 0:
                 return False
-            if any(len(q) > 0 for q in self._queues.values()):
+            if len(self._queue) > 0:
                 return False
             return not any(info.get("busy") for info in self._workers.values())

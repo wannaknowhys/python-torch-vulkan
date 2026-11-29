@@ -201,6 +201,13 @@ class TorchBackend(Backend):
             raise RuntimeError("weights_bytes before load()")
         return self._weights_bytes
 
+    def free_excluding_weights_bytes(self):
+        # Phase 6d, Q2: torch weights are resident after load(), so
+        # free_mib() already excludes them -- no subtraction. (CPU
+        # has no free_mib and raises here, like free_mib itself.)
+        free_mib, _total_mib = self.free_mib()
+        return int(free_mib * 1048576)
+
     def probe_max_single_alloc_bytes(self, rounds=10):
         # Bisect the largest single torch allocation on this device.
         if self.device != "cuda":

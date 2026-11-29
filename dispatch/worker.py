@@ -20,8 +20,8 @@ their companions) never appear here (design Tweak 1).
 Run from the backend repo (the supervisor spawns it this way; it also
 works by hand against a running supervisor):
 
-    python -m dispatch.worker --worker-id vulkan-1 --backend vulkan --pool pool-590
-    python -m dispatch.worker --worker-id cuda-1 --backend cuda --pool pool-cuda-cpu
+    python -m dispatch.worker --worker-id vulkan-1 --backend vulkan
+    python -m dispatch.worker --worker-id cuda-1 --backend cuda
 
 The worker exits when the supervisor closes the connection (shutdown) or
 the socket breaks; the supervisor requeues its in-flight row and
@@ -53,6 +53,20 @@ DEFAULT_RUNNERS = (
 )
 
 
+class _RowDeclined(Exception):
+    """Claim-time decline: the row does not fit this worker's ctx_max.
+
+    Not a failure: serve() reports it as a decline and the supervisor
+    offers the row to another device (or runs the placement fallbacks).
+    """
+
+    def __init__(self, reason: str, *, required_ctx: int, ctx_max: int) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.required_ctx = int(required_ctx)
+        self.ctx_max = int(ctx_max)
+
+
 class Worker:
     """One backend, one arena, driven by the supervisor over IPC."""
 
@@ -61,7 +75,6 @@ class Worker:
         *,
         backend_name: str,
         worker_id: str,
-        pool: str = "default",
         runners: dict[str, JobRunner],
         ctx: int = 2816,
         u_batch: int = 512,
@@ -71,7 +84,6 @@ class Worker:
     ) -> None:
         self.backend_name = backend_name
         self.worker_id = worker_id
-        self.pool = pool
         self._runners = dict(runners)
         self.ctx = ctx
         self.u_batch = u_batch
@@ -80,7 +92,8 @@ class Worker:
         self.supervisor_port = supervisor_port
         self.backend: Any = None
         self._ctx_max: int | None = None
-        self._probe_ctx_max: int | None = None
+        self._probe_bytes: int | None = None
+        self._effective_bytes_per_token: int | None = None
         self._ctxs: dict[str, Any] = {}
         self._sock: socket.socket | None = None
         self._f: Any = None
@@ -88,7 +101,12 @@ class Worker:
     # -- lifecycle ----------------------------------------------------------
 
     def start(self) -> None:
-        """Load the backend (arena) + prepare the default runner, then connect."""
+        """Load the backend (arena) + prepare the default runner, then connect.
+
+        Phase 6d order: load -> startup probe (single-alloc ceiling) ->
+        measure the effective bytes/token (vulkan differential binds) ->
+        formula ctx_max -> bind at the configured ctx -> connect.
+        """
         if self.backend_name == "vulkan":
             os.environ["GGML_VK_FORCE_MAX_BUFFER_SIZE"] = str(
                 self.max_buffer_mib * 1024 * 1024
@@ -101,75 +119,125 @@ class Worker:
         from backends import get_backend  # noqa: E402
         self.backend = get_backend(self.backend_name, BACKEND_DIR)
         self.backend.load(job_cfg.MODEL_DIR, config=job_cfg)
+        self._probe_bytes = self._startup_probe()
+        self._effective_bytes_per_token = self._measure_effective_rate()
         self._ctx_max = self._formula_ctx_max()
-        self._probe_ctx_max = self._startup_probe()
         self._bind_with_degrade()
         print(
-            "[worker %s] backend=%s prepared ctx=%d (prepared_ctx=%s) ctx_max=%d" % (self.worker_id, self.backend_name, self.ctx, self.backend.prepared_ctx, self._ctx_max),
+            f"[worker {self.worker_id}] backend={self.backend_name} prepared ctx={self.ctx} (prepared_ctx={self.backend.prepared_ctx}) ctx_max={self._ctx_max}",
             flush=True,
         )
         self._connect()
 
-    # -- Phase 6c: formula ctx_max + startup probe + bind degrade ------
+    # -- Phase 6d: effective rate + formula ctx_max + startup probe ------
     def _formula_ctx_max(self):
-        # ctx_max from the design formula (backends.base.compute_ctx_max).
-        # Backends that cannot report device memory (cpu) fall back to the
-        # configured ctx; the fallback is printed, not silent.
+        # ctx_max from the design formula (backends.base.compute_ctx_max),
+        # written in CUDA mode: free is defined as excluding weights, so
+        # the backend reports free_excluding_weights_bytes() (vulkan
+        # subtracts its not-yet-resident weights there; torch free
+        # already excludes them). The divisor is the measured effective
+        # bytes/token when the backend measured one, else the exact
+        # kv_bytes_per_token. Backends that cannot report device memory
+        # (cpu) fall back to the configured ctx; the fallback is printed,
+        # not silent.
         from backends.base import compute_ctx_max, ctx_max_reserve_bytes  # noqa: E402
         try:
-            free_mib, _total_mib = self.backend.free_mib()
-            free_bytes = int(free_mib * 1048576)
-            weights_bytes = int(self.backend.weights_bytes)
-            kv_bytes = int(self.backend.kv_bytes_per_token)
+            free_excl = int(self.backend.free_excluding_weights_bytes())
+            if self._effective_bytes_per_token is not None:
+                kv_effective = int(self._effective_bytes_per_token)
+            else:
+                kv_effective = int(self.backend.kv_bytes_per_token)
         except NotImplementedError as exc:
-            print("[worker %s] ctx_max: backend cannot report memory (%s); using configured ctx=%d" % (self.worker_id, exc, self.ctx), flush=True)
+            print(f"[worker {self.worker_id}] ctx_max: backend cannot report memory ({exc}); using configured ctx={self.ctx}", flush=True)
             return int(self.ctx)
-        reserve = ctx_max_reserve_bytes(free_bytes)
-        ctx_max = compute_ctx_max(free_bytes, weights_bytes, kv_bytes)
-        print("[worker %s] ctx_max formula: free_bytes=%d weights_bytes=%d reserve_bytes=%d kv_bytes_per_token=%d ctx_max=%d" % (self.worker_id, free_bytes, weights_bytes, reserve, kv_bytes, ctx_max), flush=True)
+        reserve = ctx_max_reserve_bytes(free_excl)
+        ctx_max = compute_ctx_max(free_excl, kv_effective)
+        print(f"[worker {self.worker_id}] ctx_max formula: free_excl={free_excl} reserve={reserve} kv_effective={kv_effective} ctx_max={ctx_max}", flush=True)
         if ctx_max <= 0:
-            raise RuntimeError("formula ctx_max=%d <= 0 (free=%d weights=%d reserve=%d kv=%d); refusing to start" % (ctx_max, free_bytes, weights_bytes, reserve, kv_bytes))
+            raise RuntimeError(f"formula ctx_max={ctx_max} <= 0 (free_excl={free_excl} reserve={reserve} kv_effective={kv_effective}); refusing to start")
         return int(ctx_max)
 
     def _startup_probe(self):
-        # Cross-check: the same formula with the probe max-single-alloc
-        # in place of free bytes. Prints both numbers + relative diff.
-        # No threshold, never refuses startup; probe errors print and pass.
-        from backends.base import compute_ctx_max  # noqa: E402
+        # Phase 6d (Q1): the single-allocation probe NO LONGER feeds the
+        # ctx formula. Its roles are the u_batch / single-chunk ceiling
+        # and a sanity check that the largest single tensor the backend
+        # needs fits under the cap: the embed leaf (vocab x hidden x
+        # 4 bytes, about 0.95 GiB for this model). Probe errors print
+        # and pass; the probe never refuses startup.
         try:
             probe_bytes = int(self.backend.probe_max_single_alloc_bytes())
         except NotImplementedError as exc:
-            print("[worker %s] probe: not supported (%s)" % (self.worker_id, exc), flush=True)
+            print(f"[worker {self.worker_id}] probe: not supported ({exc})", flush=True)
             return None
         except Exception as exc:
-            print("[worker %s] probe: failed (%s: %s); continuing with formula ctx_max" % (self.worker_id, type(exc).__name__, exc), flush=True)
+            print(f"[worker {self.worker_id}] probe: failed ({type(exc).__name__}: {exc}); continuing without a probe ceiling", flush=True)
             return None
+        embed_bytes = int(self.backend.vocab_size) * int(self.backend.hidden_size) * 4
+        fits = probe_bytes >= embed_bytes
+        print(f"[worker {self.worker_id}] probe: max_single_alloc={probe_bytes} embed_leaf={embed_bytes} fits={fits}", flush=True)
+        if not fits:
+            print(f"[worker {self.worker_id}] probe: WARNING max single alloc {probe_bytes} is below the embed leaf {embed_bytes}; binds will fail", flush=True)
+        return int(probe_bytes)
+
+    def _measure_effective_rate(self):
+        # Phase 6d (Q3): differential measurement, vulkan only. Torch
+        # returns None (KV exact from config) and cpu is not measured.
+        # A failed measurement prints and falls back to kv_bytes_per_token;
+        # it never refuses startup (the formula stays usable, optimistic
+        # on vulkan -- the bind ladder and the decline protocol still
+        # protect the run).
         try:
-            weights_bytes = int(self.backend.weights_bytes)
-            kv_bytes = int(self.backend.kv_bytes_per_token)
+            rate = self.backend.measure_effective_bytes_per_token()
         except NotImplementedError as exc:
-            print("[worker %s] probe: cannot read weights/kv (%s)" % (self.worker_id, exc), flush=True)
+            print(f"[worker {self.worker_id}] measure: not supported ({exc})", flush=True)
             return None
-        probe_ctx = compute_ctx_max(probe_bytes, weights_bytes, kv_bytes)
-        rel = (probe_ctx - self._ctx_max) / float(self._ctx_max) if self._ctx_max else 0.0
-        print("[worker %s] ctx_max probe: probe_bytes=%d probe_ctx_max=%d formula_ctx_max=%d rel_diff=%.4f" % (self.worker_id, probe_bytes, probe_ctx, self._ctx_max, rel), flush=True)
-        return int(probe_ctx)
+        except Exception as exc:
+            print(f"[worker {self.worker_id}] measure: failed ({type(exc).__name__}: {exc}); falling back to kv_bytes_per_token", flush=True)
+            return None
+        if rate is None:
+            print(f"[worker {self.worker_id}] measure: not needed (kv exact); using kv_bytes_per_token", flush=True)
+            return None
+        print(f"[worker {self.worker_id}] measure: effective_bytes_per_token={int(rate)}", flush=True)
+        return int(rate)
+
+    def _reprobe_after_oom(self):
+        # Phase 6d (Q4): re-probe ONLY on OOM -- re-measure the effective
+        # rate and recompute ctx_max from current free, then tell the
+        # supervisor the new ctx_max (best effort: before connect there
+        # is no supervisor to tell yet; the hello carries the fresh
+        # value). Never raises: on any failure the old ctx_max stands.
+        try:
+            self._effective_bytes_per_token = self._measure_effective_rate()
+            self._ctx_max = self._formula_ctx_max()
+        except Exception as exc:
+            print(f"[worker {self.worker_id}] re-probe after OOM failed ({type(exc).__name__}: {exc}); keeping ctx_max={self._ctx_max}", flush=True)
+            return
+        print(f"[worker {self.worker_id}] re-probed after OOM: ctx_max={self._ctx_max}", flush=True)
+        if self._f is not None:
+            try:
+                self._send({"type": "ctx_max", "ctx_max": int(self._ctx_max)})
+                self._recv()  # ack (None means the supervisor went away)
+            except (OSError, ValueError):
+                pass
 
     def _bind_with_degrade(self):
         # Bind the arena at the configured ctx; if that does not fit,
-        # retry once at the formula ctx_max, then fail loudly.
+        # re-probe (Q4) and retry once at the recomputed ctx_max, then
+        # fail loudly.
         try:
             self.backend.prepare(self.ctx)
             return
         except Exception as exc:
-            print("[worker %s] prepare(ctx=%d) failed (%s: %s)" % (self.worker_id, self.ctx, type(exc).__name__, exc), flush=True)
+            print(f"[worker {self.worker_id}] prepare(ctx={self.ctx}) failed ({type(exc).__name__}: {exc})", flush=True)
+        self._reprobe_after_oom()
         if self._ctx_max is not None and 0 < self._ctx_max < self.ctx:
-            print("[worker %s] degrading: retrying prepare() at formula ctx_max=%d" % (self.worker_id, self._ctx_max), flush=True)
+            print(f"[worker {self.worker_id}] degrading: retrying prepare() at re-probed ctx_max={self._ctx_max}", flush=True)
             self.backend.prepare(self._ctx_max)
             self.ctx = int(self._ctx_max)
-            print("[worker %s] degraded bind OK at ctx=%d" % (self.worker_id, self.ctx), flush=True)
+            print(f"[worker {self.worker_id}] degraded bind OK at ctx={self.ctx}", flush=True)
             return
-        raise RuntimeError("prepare(ctx=%d) failed and no smaller formula ctx_max to degrade to (ctx_max=%s)" % (self.ctx, self._ctx_max))
+        raise RuntimeError(f"prepare(ctx={self.ctx}) failed and no smaller re-probed ctx_max to degrade to (ctx_max={self._ctx_max})")
+
 
     def close(self) -> None:
         if self._f is not None:
@@ -199,8 +267,8 @@ class Worker:
             "type": "hello",
             "worker_id": self.worker_id,
             "backend": self.backend_name,
-            "pool": self.pool,
             "ctx_max": int(self._ctx_max) if self._ctx_max is not None else int(self.ctx),
+            "effective_bytes_per_token": self._effective_bytes_per_token,
         })
         msg = self._recv()
         if msg is None or msg.get("type") != "welcome":
@@ -247,21 +315,41 @@ class Worker:
         task_id = row["task_id"]
         ctx = self._ctx_for(job, runner)
         args = runner.build_args(run)
-        # The worker always runs on its own backend. The run's "backend"
-        # is only a queue hint (backend_hint / claim preference), not an
-        # instruction: a row stolen by another backend's worker must run
-        # on THAT worker's backend, or the gate conventions and output
-        # writer would mismatch the backend the worker actually holds.
+        # The worker always runs on its own backend. The row's "backend"
+        # is a hard field (Phase 6d): the supervisor only offers a row
+        # to a worker whose backend matches or is in its accepted list,
+        # so this assignment is a consistency check, not a fallback.
         args.device = self.backend_name
         args.task = task_id
         # Worker rule: chunked prefill only (no saved-prefill reuse).
         args.no_prefill = False
         args.u_batch = int(run.get("u_batch", self.u_batch))
+        # Placement fallback note (Phase 6d): the supervisor records it
+        # on the row when the row was placed via a fallback; the job
+        # copies it into the per-task summary.
+        note = row.get("fallback_note")
+        if note:
+            args.placement_note = str(note)
         row_data, prompt_ids = runner.load_row(ctx, args, task_id)
+        # Claim-time decline (Phase 6d fallback -- dispatch-time placement
+        # is primary): the supervisor places by max_new alone when the
+        # run carries no prompt length; the worker knows the true prompt
+        # length now. Declining raises _RowDeclined, which serve() turns
+        # into a decline message (no failure, no attempt burned).
+        max_new = int(getattr(args, "max_new", 2048) or 2048)
+        required_ctx = len(prompt_ids) + max_new
+        ctx_max = self._ctx_max if self._ctx_max is not None else int(self.ctx)
+        if required_ctx > ctx_max:
+            raise _RowDeclined(
+                f"required ctx {required_ctx} (prompt {len(prompt_ids)} + max_new {max_new}) exceeds ctx_max {ctx_max}",
+                required_ctx=required_ctx,
+                ctx_max=int(ctx_max),
+            )
         _summary, result_path = runner.run(
             ctx, self.backend, row_data, task_id, prompt_ids, args
         )
         return str(result_path)
+
 
     # -- main loop ----------------------------------------------------------
 
@@ -305,10 +393,14 @@ class Worker:
                 continue
             row = msg["row"]
             t0 = time.perf_counter()
+            row_id = row["id"]
+            row_task = row["task_id"]
+            row_strategy = row["strategy"]
+            row_backend = row.get("backend", "")
             print(
-                f"[worker {self.worker_id}] claimed row {row['id']} "
-                f"task={row['task_id']} strategy={row['strategy']} "
-                f"backend_hint={row['backend_hint']}",
+                f"[worker {self.worker_id}] claimed row {row_id} "
+                f"task={row_task} strategy={row_strategy} "
+                f"backend={row_backend}",
                 flush=True,
             )
             try:
@@ -320,6 +412,16 @@ class Worker:
                 }
                 n_done += 1
                 ok = True
+            except _RowDeclined as exc:
+                outcome = {
+                    "type": "decline",
+                    "row_id": row["id"],
+                    "reason": exc.reason,
+                    "ctx_max": exc.ctx_max,
+                    "required_ctx": exc.required_ctx,
+                }
+                ok = False
+                print(f"[worker {self.worker_id}] DECLINED row {row_id}: {exc.reason}", flush=True)
             except Exception as exc:  # noqa: BLE001 - record and continue
                 outcome = {
                     "type": "failed",
@@ -360,8 +462,6 @@ def build_parser() -> argparse.ArgumentParser:
                     help="backend this worker holds (also its claim preference)")
     ap.add_argument("--worker-id", required=True,
                     help="worker name (e.g. vulkan-1)")
-    ap.add_argument("--pool", default="default",
-                    help="pool this worker belongs to (default: default)")
     ap.add_argument("--job-runner", action="append", default=None,
                     metavar="NAME=PATH",
                     help="runner for a job ('name=module:Class' or "
@@ -396,7 +496,6 @@ def main() -> int:
     worker = Worker(
         backend_name=args.backend,
         worker_id=args.worker_id,
-        pool=args.pool,
         runners=runners,
         ctx=args.ctx,
         u_batch=args.u_batch,

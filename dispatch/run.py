@@ -1,16 +1,18 @@
-"""Supervisor entry (Step 6 Phase 3, design section 8.6).
+"""Supervisor entry (Step 6 Phase 6d, design section 8.6).
 
-One supervisor process holds the in-memory queues (one per pool) and
-supervises one worker subprocess per device (see dispatch/supervisor.py).
-Start it from the backend repo:
+One supervisor process holds the in-memory global queue and supervises
+one worker subprocess per device (see dispatch/supervisor.py). Start it
+from the backend repo:
 
-    python -m dispatch.run --workers vulkan-1@pool-590 cuda-1@pool-cuda-cpu cpu-1@pool-cuda-cpu
+    python -m dispatch.run --workers vulkan-1 cuda-1 cpu-1
     python -m dispatch.run --workers vulkan-1 --drain
+    python -m dispatch.run --workers vulkan-1 cuda-1 cpu-1 --accept cpu-1:cpu,cuda
 
---workers takes one entry per device: "<backend>-<name>[@<pool>]"
-(e.g. "cuda-1@pool-cuda-cpu"); the backend is the prefix before the
-first "-"; the pool defaults to "default". One worker per device; one
-worker holds one backend; pool membership is per worker, given at spawn.
+--workers takes one entry per device: "<backend>-<name>"
+(e.g. "cuda-1"); the backend is the prefix before the first "-".
+One worker per device; one worker holds one backend. A worker runs only
+rows whose backend matches its own or is in its accepted-backends list
+(--accept WORKER:backend,backend; default: its own backend only).
 
 --research-dir is the llm-info-geometry checkout (the runners live
 there); it comes from the LLM_INFO_GEOMETRY_DIR environment variable
@@ -41,21 +43,55 @@ from dispatch.worker import DEFAULT_RUNNERS  # noqa: E402
 
 
 def _parse_worker_spec(spec: str) -> dict[str, str]:
-    """"<backend>-<name>[@<pool>]" -> {worker_id, backend, pool}."""
+    """"<backend>-<name>" -> {worker_id, backend} (Phase 6d: no pools)."""
     if "@" in spec:
-        name, pool = spec.split("@", 1)
-    else:
-        name, pool = spec, "default"
+        raise ValueError(
+            f"bad --workers entry {spec!r}: '@pool' was removed in Phase 6d; "
+            "use --accept WORKER:backend,backend for cross-backend backup"
+        )
+    name = spec
     backend = name.split("-", 1)[0]
     if backend not in ("vulkan", "cuda", "cpu"):
         raise ValueError(
             f"bad --workers entry {spec!r}: backend must be vulkan/cuda/cpu"
         )
-    if not name or not pool:
+    if not name:
         raise ValueError(
-            f"bad --workers entry {spec!r}: expected '<backend>-<name>[@<pool>]'"
+            f"bad --workers entry {spec!r}: expected '<backend>-<name>'"
         )
-    return {"worker_id": name, "backend": backend, "pool": pool}
+    return {"worker_id": name, "backend": backend}
+
+
+def _parse_accept_entries(entries: list[str] | None, worker_specs: list[dict]) -> None:
+    """--accept WORKER:backend,backend -> per-worker accepted_backends.
+
+    Mutates worker_specs in place (each spec gains "accepted_backends").
+    Default (no --accept entry): the worker accepts its own backend only.
+    A worker always accepts its own backend, even if --accept omits it.
+    """
+    by_id = {s["worker_id"]: s for s in worker_specs}
+    for s in worker_specs:
+        s["accepted_backends"] = [s["backend"]]
+    for entry in entries or []:
+        if ":" not in entry:
+            raise ValueError(
+                f"bad --accept entry {entry!r}: expected 'WORKER:backend,backend'"
+            )
+        worker_id, backends = entry.split(":", 1)
+        if worker_id not in by_id:
+            raise ValueError(
+                f"bad --accept entry {entry!r}: unknown worker {worker_id!r} "
+                f"(workers: {sorted(by_id)})"
+            )
+        accepted = [b.strip() for b in backends.split(",") if b.strip()]
+        if not accepted or any(b not in ("vulkan", "cuda", "cpu") for b in accepted):
+            raise ValueError(
+                f"bad --accept entry {entry!r}: backends must be vulkan/cuda/cpu"
+            )
+        own = by_id[worker_id]["backend"]
+        if own not in accepted:
+            accepted = [own] + accepted
+        by_id[worker_id]["accepted_backends"] = accepted
 
 
 def _resolve_research_dir(flag: Path | None) -> Path:
@@ -92,10 +128,15 @@ def build_parser() -> argparse.ArgumentParser:
         description="Supervisor: in-memory queues + one worker per device."
     )
     ap.add_argument("--workers", nargs="+", required=True,
-                    metavar="NAME[@POOL]",
+                    metavar="NAME",
                     help="one entry per device, e.g. "
-                         "vulkan-1@pool-590 cuda-1@pool-cuda-cpu "
-                         "cpu-1@pool-cuda-cpu")
+                         "vulkan-1 cuda-1 cpu-1")
+    ap.add_argument("--accept", action="append", default=None,
+                    metavar="WORKER:BACKEND,BACKEND",
+                    help="cross-backend backup: worker accepts these "
+                         "backends in addition to its own, e.g. "
+                         "--accept cpu-1:cpu,cuda; default: each worker "
+                         "accepts its own backend only")
     ap.add_argument("--research-dir", type=Path, default=None,
                     help="llm-info-geometry checkout (default: "
                          "LLM_INFO_GEOMETRY_DIR env, else sibling checkout)")
@@ -131,6 +172,11 @@ def main() -> int:
     ids = [s["worker_id"] for s in worker_specs]
     if len(set(ids)) != len(ids):
         print(f"[run] duplicate worker ids in --workers: {args.workers}", file=sys.stderr)
+        return 2
+    try:
+        _parse_accept_entries(args.accept, worker_specs)
+    except ValueError as exc:
+        print(f"[run] {exc}", file=sys.stderr)
         return 2
     research_dir = _resolve_research_dir(args.research_dir)
     try:

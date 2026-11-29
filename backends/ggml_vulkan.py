@@ -36,7 +36,13 @@ from typing import Any
 
 import numpy as np
 
-from .base import Backend, PrefillResult, StepResult
+from .base import (
+    MEASURE_CTX_HI,
+    MEASURE_CTX_LO,
+    Backend,
+    PrefillResult,
+    StepResult,
+)
 from . import ggml_model as fm
 
 
@@ -433,6 +439,46 @@ class VulkanBackend(Backend):
         if self._weights_bytes is None:
             raise RuntimeError("weights_bytes before load()")
         return self._weights_bytes
+
+    def free_excluding_weights_bytes(self):
+        # Phase 6d, Q2: weights are host RAM until bind, so the
+        # formula's free (defined as excluding weights) is free
+        # minus weights. After the Step 7 load/prepare split the
+        # weights are resident from load() and this subtraction
+        # disappears; the formula does not change.
+        free_mib, _total_mib = self.free_mib()
+        return int(free_mib * 1048576) - int(self.weights_bytes)
+
+    def measure_effective_bytes_per_token(self, ctx_lo=MEASURE_CTX_LO, ctx_hi=MEASURE_CTX_HI):
+        # Differential measurement (Phase 6d, Q3): bind at two ctx
+        # values and read free after each. The fixed arena part
+        # (weights) cancels in the difference; the slope is KV +
+        # intermediates per token. Each probe bind is unprepared
+        # again so the worker rebinds at the configured ctx
+        # afterwards (a 20000 arena left bound would waste about
+        # 850 MB VRAM).
+        if self._vk is None:
+            raise RuntimeError("measure before load()")
+        if int(ctx_hi) <= int(ctx_lo):
+            raise ValueError("measure needs ctx_hi > ctx_lo")
+        try:
+            self.prepare(int(ctx_lo))
+            free_lo_mib, _ = self.free_mib()
+        finally:
+            self.unprepare()
+        try:
+            self.prepare(int(ctx_hi))
+            free_hi_mib, _ = self.free_mib()
+        finally:
+            self.unprepare()
+        free_lo = int(free_lo_mib * 1048576)
+        free_hi = int(free_hi_mib * 1048576)
+        rate = (free_lo - free_hi) // (int(ctx_hi) - int(ctx_lo))
+        kv = int(self.kv_bytes_per_token)
+        print(f"[vulkan] effective bytes/token: free_lo={free_lo} free_hi={free_hi} rate={rate} kv={kv}", flush=True)
+        if rate <= 0 or rate < kv:
+            raise RuntimeError(f"implausible measured rate {rate} (kv {kv}); refusing to use it")
+        return int(rate)
 
     def probe_max_single_alloc_bytes(self, rounds=10):
         # Bisect the largest single ggml tensor allocation (same method

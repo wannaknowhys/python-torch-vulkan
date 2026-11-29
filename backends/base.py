@@ -53,22 +53,35 @@ SAMPLED_LAYERS_DEFAULT = (3, 7, 11, 15, 19, 23)
 MIB = 1048576
 CTX_MAX_RESERVE_MIB = 512
 
+# Differential-measurement probe binds (Phase 6d, Q3): the effective
+# bytes/token is measured by binding at these two ctx values and reading
+# the free-memory difference. 2816 is the configured arena ctx; 20000 is
+# large enough for the slope to dominate free-reading noise, small enough
+# to bind on the 590 (its arena is about 3.7 GiB there).
+MEASURE_CTX_LO = 2816
+MEASURE_CTX_HI = 20000
+
 
 def ctx_max_reserve_bytes(free_bytes):
     # Headroom (design section 8.3 mechanism 4, Q2): max(512 MiB, 10% free).
     return max(CTX_MAX_RESERVE_MIB * MIB, int(free_bytes) // 10)
 
 
-def compute_ctx_max(free_bytes, weights_bytes, kv_bytes_per_token):
-    # ctx_max = (free - weights - reserve) // kv_bytes_per_token, floored.
-    # free_bytes is device memory free BEFORE the decode graph binds.
-    # On vulkan the weights are host RAM until bind, so the subtraction
-    # is exact there. On torch the weights are already resident, so
-    # free_bytes already excludes them and this subtracts them a second
-    # time: the result stays conservative (smaller ctx_max), never larger.
-    # May be <= 0 when nothing fits; the caller treats that as a hard fail.
-    reserve = ctx_max_reserve_bytes(free_bytes)
-    return (int(free_bytes) - int(weights_bytes) - reserve) // int(kv_bytes_per_token)
+def compute_ctx_max(free_excluding_weights_bytes, kv_effective_bytes_per_token):
+    # ctx_max = (free_excluding_weights - reserve) // kv_effective, floored.
+    # The formula is written in CUDA mode (Phase 6d, Q2): free is DEFINED
+    # as excluding weights (the torch convention -- torch weights are
+    # resident after load(), so free_mib() already excludes them). A
+    # backend whose weights are NOT resident yet (vulkan until the Step 7
+    # load/prepare split) normalizes in free_excluding_weights_bytes();
+    # the formula itself has no weights term and does not change when
+    # that normalization disappears. kv_effective is the measured
+    # effective bytes/token (KV + intermediates, Phase 6d Q3) on vulkan,
+    # or the exact kv_bytes_per_token on torch. May be <= 0 when nothing
+    # fits; the caller treats that as a hard fail.
+    free_excl = int(free_excluding_weights_bytes)
+    reserve = ctx_max_reserve_bytes(free_excl)
+    return (free_excl - reserve) // int(kv_effective_bytes_per_token)
 
 
 @dataclass
@@ -154,12 +167,32 @@ class Backend(ABC):
         # from the loaded model; raises before load().
         raise NotImplementedError("%s does not report weights_bytes" % self.name)
 
+    def free_excluding_weights_bytes(self):
+        # Device free bytes with weights excluded -- the ctx_max
+        # formula's free (Phase 6d, Q2). Torch: free_mib() already
+        # excludes the resident weights. Vulkan (until Step 7): the
+        # weights are still host RAM, so the implementation subtracts
+        # weights_bytes. Raises when the backend cannot report memory.
+        raise NotImplementedError(f"{self.name} does not report device memory")
+
+    def measure_effective_bytes_per_token(self, ctx_lo=MEASURE_CTX_LO, ctx_hi=MEASURE_CTX_HI):
+        # Differential measurement (Phase 6d, Q3): bind at two ctx values,
+        # read free after each, return (free_lo - free_hi) // (ctx_hi -
+        # ctx_lo) -- KV + intermediates per token, no hardcoded constant.
+        # The base returns None: backends whose KV cost is exact from
+        # config (torch) do not measure and use kv_bytes_per_token.
+        # Vulkan overrides this. Runs BEFORE the first real bind; the
+        # worker rebinds at the configured ctx afterwards.
+        return None
+
     def probe_max_single_alloc_bytes(self, rounds=10):
         # Largest single tensor allocation the backend grants (bisect
-        # over rounds attempts), in bytes. Startup cross-check: the same
-        # formula as compute_ctx_max, with this number in place of free
-        # bytes, is printed next to the formula value. No threshold and
-        # never a startup failure (the worker catches everything here).
+        # over rounds attempts), in bytes. Phase 6d (Q1): the probe no
+        # longer feeds the ctx formula -- it is the u_batch /
+        # single-chunk ceiling, plus a sanity check that the largest
+        # single tensor the backend needs fits under the cap. No
+        # threshold and never a startup failure (the worker catches
+        # everything here).
         # Backends without a device allocator raise NotImplementedError.
         raise NotImplementedError("%s does not support a single-allocation probe" % self.name)
 
