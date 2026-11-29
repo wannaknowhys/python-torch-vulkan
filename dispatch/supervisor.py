@@ -466,6 +466,7 @@ class Supervisor:
     def _enqueue_locked(self, rows: list[dict[str, Any]]) -> list[int]:
         """Assign ids + pools and append rows. Caller holds the lock."""
         ids: list[int] = []
+        known_pools = {s["pool"] for s in self._worker_specs}
         for r in rows:
             row = {
                 "id": self._next_id,
@@ -487,6 +488,16 @@ class Supervisor:
             self._rows[row["id"]] = row
             self._queues.setdefault(row["pool"], deque()).append(row)
             ids.append(row["id"])
+            if row["pool"] not in known_pools:
+                # Phase 6a: a row in a pool with no worker would sit queued
+                # forever; say so loudly at enqueue time instead of silently.
+                print(
+                    "[supervisor] WARNING: row %s (%s) is in pool %r, "
+                    "which has no worker in --workers; it will stay "
+                    "queued until a worker of that pool connects"
+                    % (row["id"], row["task_id"], row["pool"]),
+                    flush=True,
+                )
         return ids
 
     def _pool_for_row(self, r: dict[str, Any]) -> str:
