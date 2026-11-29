@@ -40,6 +40,7 @@ from .base import (
     MEASURE_CTX_HI,
     MEASURE_CTX_LO,
     Backend,
+    check_logits_finite,
     PrefillResult,
     StepResult,
 )
@@ -591,6 +592,11 @@ class VulkanBackend(Backend):
         if self._dec is None:
             raise RuntimeError("decode_step() before prepare()")
         logits, sampled = self._dec.step(int(tok_id), int(pos))
+        # Logits finiteness (Vulkan NaN fix, 2026-11-29): a non-finite
+        # logit means the forward itself broke -- fail loudly here
+        # instead of silently completing with garbage tokens.
+        check_logits_finite(logits, backend_name=self.name,
+                            tok_id=int(tok_id), pos=int(pos))
         # Gate input on the 590 is the STEERED h19 (sampled pointer sits
         # after the steer ADD node) -- see backends/base.py.
         return StepResult(logits=logits, sampled=sampled,

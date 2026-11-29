@@ -84,6 +84,40 @@ def compute_ctx_max(free_excluding_weights_bytes, kv_effective_bytes_per_token):
     return (free_excl - reserve) // int(kv_effective_bytes_per_token)
 
 
+class NonFiniteLogitsError(RuntimeError):
+    """Logits with a non-finite (NaN / +-inf) entry left a backend.
+
+    Raised by check_logits_finite() from a backend's decode_step().
+    A non-finite logit means the forward itself broke -- e.g. the ggml
+    Vulkan soft_max_large max-reduction bug (2026-11-29): the row max
+    came out -inf and exp(-inf - (-inf)) = NaN, so all 248,320 logits
+    were NaN at the first decode step. That must fail the task loudly
+    here, never silently complete with garbage tokens.
+    """
+
+
+def check_logits_finite(logits, *, backend_name, tok_id, pos):
+    """Fail loudly on the first non-finite logit from a decode step.
+
+    Called by every backend's decode_step() -- the single choke point
+    every fed token passes through (prompt feed, chunked prefill,
+    generation) -- so a future backend/numerics bug cannot silently
+    produce tokens. Cheap: one isfinite pass over the (V,) logits.
+    Raises NonFiniteLogitsError; returns None when all finite.
+    """
+    arr = np.asarray(logits)
+    bad = ~np.isfinite(arr)
+    n_bad = int(bad.sum())
+    if n_bad == 0:
+        return
+    first = int(np.argmax(bad))
+    raise NonFiniteLogitsError(
+        f"{backend_name}: non-finite logits at tok={tok_id} pos={pos}: "
+        f"{n_bad}/{arr.size} entries non-finite "
+        f"(first at index {first}, value {arr.flat[first]!r})"
+    )
+
+
 @dataclass
 class PrefillResult:
     """One full-prompt forward: logits + sampled hidden per layer.

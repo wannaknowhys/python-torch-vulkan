@@ -47,7 +47,7 @@ import numpy as np
 import torch
 from transformers import AutoModelForCausalLM
 
-from .base import Backend, PrefillResult, StepResult
+from .base import Backend, PrefillResult, StepResult, check_logits_finite
 
 SAMPLED_LAYERS = (3, 7, 11, 15, 19, 23)
 
@@ -261,6 +261,11 @@ class TorchBackend(Backend):
                               use_cache=True)
         self._cache = out.past_key_values
         logits = out.logits[0, -1].detach().float().cpu().numpy().astype(np.float32)
+        # Logits finiteness (Vulkan NaN fix, 2026-11-29): same loud fail
+        # as the vulkan backend -- a non-finite logit means the forward
+        # itself broke.
+        check_logits_finite(logits, backend_name=self.name,
+                            tok_id=int(tok_id), pos=int(pos))
         sampled = {li: np.ascontiguousarray(self._cap[li], dtype=np.float32)
                    for li in SAMPLED_LAYERS}
         return StepResult(logits=np.ascontiguousarray(logits), sampled=sampled,
