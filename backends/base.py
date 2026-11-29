@@ -50,6 +50,26 @@ STEER_LAYERS_DEFAULT = (15, 19)
 GATE_LAYER_DEFAULT = 19
 SAMPLED_LAYERS_DEFAULT = (3, 7, 11, 15, 19, 23)
 
+MIB = 1048576
+CTX_MAX_RESERVE_MIB = 512
+
+
+def ctx_max_reserve_bytes(free_bytes):
+    # Headroom (design section 8.3 mechanism 4, Q2): max(512 MiB, 10% free).
+    return max(CTX_MAX_RESERVE_MIB * MIB, int(free_bytes) // 10)
+
+
+def compute_ctx_max(free_bytes, weights_bytes, kv_bytes_per_token):
+    # ctx_max = (free - weights - reserve) // kv_bytes_per_token, floored.
+    # free_bytes is device memory free BEFORE the decode graph binds.
+    # On vulkan the weights are host RAM until bind, so the subtraction
+    # is exact there. On torch the weights are already resident, so
+    # free_bytes already excludes them and this subtracts them a second
+    # time: the result stays conservative (smaller ctx_max), never larger.
+    # May be <= 0 when nothing fits; the caller treats that as a hard fail.
+    reserve = ctx_max_reserve_bytes(free_bytes)
+    return (int(free_bytes) - int(weights_bytes) - reserve) // int(kv_bytes_per_token)
+
 
 @dataclass
 class PrefillResult:
@@ -113,9 +133,35 @@ class Backend(ABC):
         """ctx of the currently bound decode graph, or None.
 
         The forward framework skips prepare() when this is already >=
-        the needed ctx (arena reuse). Torch backends return None (no
-        bound graph; prepare() is a no-op there)."""
+        the needed ctx (arena reuse). Backends with no fixed-size graph
+        (torch) report the largest ctx prepare() was called with: the
+        cache grows dynamically, so the number is a capacity claim, not
+        a bound graph."""
         return None
+
+    @property
+    def kv_bytes_per_token(self):
+        # KV-cache bytes per sequence position (K and V together, all
+        # layers that keep a per-position cache): 2 * n_full_layers *
+        # kv_heads * head_dim * dtype_bytes. DeltaNet layers keep
+        # fixed-size recurrent state, so they contribute 0 per token.
+        # Derived from the loaded model config; raises before load().
+        raise NotImplementedError("%s does not report kv_bytes_per_token" % self.name)
+
+    @property
+    def weights_bytes(self):
+        # Weight bytes the decode graph holds in device memory. Derived
+        # from the loaded model; raises before load().
+        raise NotImplementedError("%s does not report weights_bytes" % self.name)
+
+    def probe_max_single_alloc_bytes(self, rounds=10):
+        # Largest single tensor allocation the backend grants (bisect
+        # over rounds attempts), in bytes. Startup cross-check: the same
+        # formula as compute_ctx_max, with this number in place of free
+        # bytes, is printed next to the formula value. No threshold and
+        # never a startup failure (the worker catches everything here).
+        # Backends without a device allocator raise NotImplementedError.
+        raise NotImplementedError("%s does not support a single-allocation probe" % self.name)
 
     @abstractmethod
     def prefill(self, prompt_ids: list[int]) -> PrefillResult:

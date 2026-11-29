@@ -5,8 +5,8 @@
 # to 4095 MiB. This answers the arena-design question: can one long-lived
 # worker hold one backend + one buffer sized for max Tmax?
 #
-# Method (mirrors full-model-vk.py bindings exactly; that file is imported,
-# never edited):
+# Method (mirrors backends/ggml_model.py bindings exactly; that module
+# is imported, never edited):
 #   * GgmlVk()               -- ggml_backend_vk_init(0)
 #   * ggml_init(no_alloc)    -- host-side ctx for tensor metadata only
 #   * ggml_new_tensor_1d(ctx, F32, target_bytes/4) -- ONE large tensor
@@ -51,16 +51,16 @@ os.environ["GGML_VK_FORCE_MAX_BUFFER_SIZE"] = FORCE_MAX_BUFFER_SIZE
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_DIR = os.path.dirname(SCRIPT_DIR)  # python-torch-vulkan/
-FULL_MODEL_VK = os.path.join(REPO_DIR, "full-model-vk.py")
+# full-model-vk.py moved to backends/ggml_model.py in Step 6 Phase 4;
+# the probe imports that module (same GgmlVk bindings, same method).
 
 GGML_F32 = 0
 CTX_MEM_SIZE = 16 * 1024 * 1024  # host-side ctx metadata only (no_alloc=True)
 
 
 def _load_full_model_vk():
-    spec = importlib.util.spec_from_file_location("full_model_vk", FULL_MODEL_VK)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.path.insert(0, REPO_DIR)
+    from backends import ggml_model as mod
     return mod
 
 

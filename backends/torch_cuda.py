@@ -85,6 +85,9 @@ class TorchBackend(Backend):
         self._deltas: dict[int, torch.Tensor | None] = {}
         self._patches: dict[int, tuple[torch.Tensor, torch.Tensor | None]] = {}
         self._cache: Any = None
+        self._prepared_ctx: int | None = None
+        self._weights_bytes: int | None = None
+        self._kv_bytes_per_token: int | None = None
 
     # -- hooks --------------------------------------------------------------
     def _make_hook(self, layer_idx: int):
@@ -156,13 +159,72 @@ class TorchBackend(Backend):
             )
             self._handles.append(mod.register_forward_hook(self._make_hook(layer_idx)))
         self.sampled_layers = SAMPLED_LAYERS
-        print(f"[torch-{self.name}] model loaded on {self.device} "
-              f"dtype={self.torch_dtype} layers={len(layers)}", flush=True)
+        cfg = getattr(self._model.config, "text_config", self._model.config)
+        layer_types = list(getattr(cfg, "layer_types", []))
+        n_full = sum(1 for t in layer_types if t == "full_attention")
+        kv_heads = int(getattr(cfg, "num_key_value_heads", 0))
+        head_dim = int(getattr(cfg, "head_dim", 0))
+        if n_full <= 0 or kv_heads <= 0 or head_dim <= 0:
+            raise RuntimeError("cannot derive kv_bytes_per_token from model config")
+        dtype_bytes = int(torch.tensor([], dtype=self.torch_dtype).element_size())
+        self._kv_bytes_per_token = 2 * n_full * kv_heads * head_dim * dtype_bytes
+        self._weights_bytes = sum(
+            int(p.numel()) * int(p.element_size()) for p in self._model.parameters()
+        )
+        print("[torch-%s] model loaded on %s dtype=%s layers=%d weights_bytes=%d kv_bytes_per_token=%d" % (self.name, self.device, self.torch_dtype, len(layers), self._weights_bytes, self._kv_bytes_per_token), flush=True)
 
     def prepare(self, ctx: int) -> None:
-        # No-op by design: torch has no fixed-size graph; the KV cache
-        # grows dynamically, so there is nothing to bind at ctx.
+        # No graph to bind (torch has no fixed-size graph; the KV cache
+        # grows dynamically), but record the largest ctx asked for so
+        # prepared_ctx reports a real value (Phase 6c): the forward
+        # framework skips prepare() when prepared_ctx already covers
+        # the needed ctx, and the worker prints this number at startup.
+        if int(ctx) <= 0:
+            raise ValueError("prepare() needs ctx > 0, got %r" % (ctx,))
+        if self._prepared_ctx is None or int(ctx) > self._prepared_ctx:
+            self._prepared_ctx = int(ctx)
         return None
+
+    @property
+    def prepared_ctx(self):
+        return self._prepared_ctx
+
+    @property
+    def kv_bytes_per_token(self):
+        if self._kv_bytes_per_token is None:
+            raise RuntimeError("kv_bytes_per_token before load()")
+        return self._kv_bytes_per_token
+
+    @property
+    def weights_bytes(self):
+        if self._weights_bytes is None:
+            raise RuntimeError("weights_bytes before load()")
+        return self._weights_bytes
+
+    def probe_max_single_alloc_bytes(self, rounds=10):
+        # Bisect the largest single torch allocation on this device.
+        if self.device != "cuda":
+            raise NotImplementedError("single-allocation probe needs CUDA")
+        if not torch.cuda.is_available():
+            raise NotImplementedError("single-allocation probe needs CUDA")
+        free_b, _total_b = torch.cuda.mem_get_info()
+        lo = 0
+        hi = int(free_b)
+        best = 0
+        for _round in range(int(rounds)):
+            mid = (lo + hi) // 2
+            if mid <= 0:
+                break
+            try:
+                buf = torch.empty(mid, dtype=torch.uint8, device="cuda")
+                del buf
+                torch.cuda.empty_cache()
+                best = mid
+                lo = mid + 1
+            except Exception:
+                torch.cuda.empty_cache()
+                hi = mid - 1
+        return int(best)
 
     def prefill(self, prompt_ids: list[int]) -> PrefillResult:
         if self._model is None:
@@ -250,6 +312,8 @@ class TorchBackend(Backend):
 
     def unprepare(self) -> None:
         # No-op: torch has no bound graph; reset() is the per-task step.
+        # Clear the recorded ctx so the next prepare() records fresh.
+        self._prepared_ctx = None
         return None
 
     def close(self) -> None:
@@ -260,6 +324,9 @@ class TorchBackend(Backend):
         self._layers = None
         self._final_norm = None
         self._cache = None
+        self._prepared_ctx = None
+        self._weights_bytes = None
+        self._kv_bytes_per_token = None
         gc.collect()
         if self.device == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()

@@ -29,6 +29,7 @@ of core.forward, which steps the prompt through decode_step.
 from __future__ import annotations
 
 import ctypes
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -389,6 +390,8 @@ class VulkanBackend(Backend):
         self._dec: DecodeModel | None = None
         self._ctx: int | None = None
         self._pending_steer: dict[int, np.ndarray | None] = {}
+        self._weights_bytes: int | None = None
+        self._kv_bytes_per_token: int | None = None
 
     # -- lifecycle ----------------------------------------------------------
     def load(self, model_dir: Path | str, config: Any = None) -> None:
@@ -404,12 +407,86 @@ class VulkanBackend(Backend):
         ALL, emb, w_final, layer_types, text_params = fm.load_all_weights()
         fm.LAYER_TYPES = layer_types
         self._ALL, self._emb, self._w_final = ALL, emb, w_final
+        # Phase 6c: weight bytes are the loaded F32 text weights
+        # (text_params is asserted == 752393024 inside load_all_weights).
+        # DecodeModel.weight_bytes must NOT be used here: it also counts
+        # the KV cache (ctx-dependent) and the fixed DeltaNet state.
+        self._weights_bytes = int(text_params) * 4
+        n_full = sum(1 for t in layer_types if t == "full_attention")
+        self._kv_bytes_per_token = 2 * n_full * fm.KV_HEADS * fm.HEAD_DIM * 4
         print(f"[vulkan] {self._vk.device_desc} free_MiB={self._vk.free_mib()[0]:.0f} "
               f"ggml={self._vk.ggml_version} text_params={text_params}", flush=True)
+        print("[vulkan] weights_bytes=%d kv_bytes_per_token=%d" % (self._weights_bytes, self._kv_bytes_per_token), flush=True)
 
     @property
     def prepared_ctx(self) -> int | None:
         return self._ctx if self._dec is not None else None
+
+    @property
+    def kv_bytes_per_token(self):
+        if self._kv_bytes_per_token is None:
+            raise RuntimeError("kv_bytes_per_token before load()")
+        return self._kv_bytes_per_token
+
+    @property
+    def weights_bytes(self):
+        if self._weights_bytes is None:
+            raise RuntimeError("weights_bytes before load()")
+        return self._weights_bytes
+
+    def probe_max_single_alloc_bytes(self, rounds=10):
+        # Bisect the largest single ggml tensor allocation (same method
+        # as probes/vram-arena-probe.py: one F32 tensor, graph, alloc).
+        # hi is capped at the backend max_buffer_size, so attempts stay
+        # under the cap and fail with NULL instead of a C++ throw.
+        if self._vk is None:
+            raise RuntimeError("probe before load()")
+        free_mib, _total_mib = self.free_mib()
+        cap = int(os.environ.get("GGML_VK_FORCE_MAX_BUFFER_SIZE", str(2 * 1024 * 1024 * 1024)))
+        hi = min(int(free_mib * 1048576), cap)
+        lo = 0
+        best = 0
+        vk = self._vk
+        for _round in range(int(rounds)):
+            mid = (lo + hi) // 2
+            mid = (mid // 4) * 4
+            if mid <= 0:
+                break
+            gctx = None
+            buf = None
+            ok = False
+            try:
+                gctx = vk.base.ggml_init(fm.GgmlInitParams(16 * 1024 * 1024, None, True))
+                if not gctx:
+                    raise RuntimeError("ggml_init returned NULL")
+                tensor = vk.base.ggml_new_tensor_1d(gctx, fm.GGML_F32, mid // 4)
+                if not tensor:
+                    raise RuntimeError("ggml_new_tensor_1d returned NULL")
+                graph = vk.base.ggml_new_graph(gctx)
+                vk.base.ggml_build_forward_expand(graph, tensor)
+                buf = vk.base.ggml_backend_alloc_ctx_tensors(gctx, vk.backend)
+                if not buf:
+                    raise RuntimeError("ggml_backend_alloc_ctx_tensors returned NULL")
+                ok = True
+            except Exception:
+                ok = False
+            finally:
+                try:
+                    if buf and vk._buffer_free is not None:
+                        vk._buffer_free(buf)
+                except Exception:
+                    pass
+                try:
+                    if gctx:
+                        vk.base.ggml_free(gctx)
+                except Exception:
+                    pass
+            if ok:
+                best = mid
+                lo = mid + 4
+            else:
+                hi = mid - 4
+        return int(best)
 
     def prefill(self, prompt_ids: list[int]) -> PrefillResult:
         """Resident full-prompt forward (fm.ResidentFullModel).
@@ -441,7 +518,9 @@ class VulkanBackend(Backend):
                              logits_last=np.ascontiguousarray(logits[-1]))
 
     def prepare(self, ctx: int) -> None:
-        if self._dec is not None and int(ctx) <= self._ctx:
+        # A failed bind leaves _dec set with _ctx None: the next
+        # prepare() must rebind, not compare against None (6c degrade).
+        if self._dec is not None and self._ctx is not None and int(ctx) <= self._ctx:
             # Arena reuse: already bound at a sufficient ctx.
             return
         if self._dec is not None:

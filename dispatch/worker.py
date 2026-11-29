@@ -79,6 +79,8 @@ class Worker:
         self.supervisor_host = supervisor_host
         self.supervisor_port = supervisor_port
         self.backend: Any = None
+        self._ctx_max: int | None = None
+        self._probe_ctx_max: int | None = None
         self._ctxs: dict[str, Any] = {}
         self._sock: socket.socket | None = None
         self._f: Any = None
@@ -99,14 +101,75 @@ class Worker:
         from backends import get_backend  # noqa: E402
         self.backend = get_backend(self.backend_name, BACKEND_DIR)
         self.backend.load(job_cfg.MODEL_DIR, config=job_cfg)
-        self.backend.prepare(self.ctx)
+        self._ctx_max = self._formula_ctx_max()
+        self._probe_ctx_max = self._startup_probe()
+        self._bind_with_degrade()
         print(
-            f"[worker {self.worker_id}] backend={self.backend_name} "
-            f"prepared ctx={self.ctx} (prepared_ctx="
-            f"{self.backend.prepared_ctx})",
+            "[worker %s] backend=%s prepared ctx=%d (prepared_ctx=%s) ctx_max=%d" % (self.worker_id, self.backend_name, self.ctx, self.backend.prepared_ctx, self._ctx_max),
             flush=True,
         )
         self._connect()
+
+    # -- Phase 6c: formula ctx_max + startup probe + bind degrade ------
+    def _formula_ctx_max(self):
+        # ctx_max from the design formula (backends.base.compute_ctx_max).
+        # Backends that cannot report device memory (cpu) fall back to the
+        # configured ctx; the fallback is printed, not silent.
+        from backends.base import compute_ctx_max, ctx_max_reserve_bytes  # noqa: E402
+        try:
+            free_mib, _total_mib = self.backend.free_mib()
+            free_bytes = int(free_mib * 1048576)
+            weights_bytes = int(self.backend.weights_bytes)
+            kv_bytes = int(self.backend.kv_bytes_per_token)
+        except NotImplementedError as exc:
+            print("[worker %s] ctx_max: backend cannot report memory (%s); using configured ctx=%d" % (self.worker_id, exc, self.ctx), flush=True)
+            return int(self.ctx)
+        reserve = ctx_max_reserve_bytes(free_bytes)
+        ctx_max = compute_ctx_max(free_bytes, weights_bytes, kv_bytes)
+        print("[worker %s] ctx_max formula: free_bytes=%d weights_bytes=%d reserve_bytes=%d kv_bytes_per_token=%d ctx_max=%d" % (self.worker_id, free_bytes, weights_bytes, reserve, kv_bytes, ctx_max), flush=True)
+        if ctx_max <= 0:
+            raise RuntimeError("formula ctx_max=%d <= 0 (free=%d weights=%d reserve=%d kv=%d); refusing to start" % (ctx_max, free_bytes, weights_bytes, reserve, kv_bytes))
+        return int(ctx_max)
+
+    def _startup_probe(self):
+        # Cross-check: the same formula with the probe max-single-alloc
+        # in place of free bytes. Prints both numbers + relative diff.
+        # No threshold, never refuses startup; probe errors print and pass.
+        from backends.base import compute_ctx_max  # noqa: E402
+        try:
+            probe_bytes = int(self.backend.probe_max_single_alloc_bytes())
+        except NotImplementedError as exc:
+            print("[worker %s] probe: not supported (%s)" % (self.worker_id, exc), flush=True)
+            return None
+        except Exception as exc:
+            print("[worker %s] probe: failed (%s: %s); continuing with formula ctx_max" % (self.worker_id, type(exc).__name__, exc), flush=True)
+            return None
+        try:
+            weights_bytes = int(self.backend.weights_bytes)
+            kv_bytes = int(self.backend.kv_bytes_per_token)
+        except NotImplementedError as exc:
+            print("[worker %s] probe: cannot read weights/kv (%s)" % (self.worker_id, exc), flush=True)
+            return None
+        probe_ctx = compute_ctx_max(probe_bytes, weights_bytes, kv_bytes)
+        rel = (probe_ctx - self._ctx_max) / float(self._ctx_max) if self._ctx_max else 0.0
+        print("[worker %s] ctx_max probe: probe_bytes=%d probe_ctx_max=%d formula_ctx_max=%d rel_diff=%.4f" % (self.worker_id, probe_bytes, probe_ctx, self._ctx_max, rel), flush=True)
+        return int(probe_ctx)
+
+    def _bind_with_degrade(self):
+        # Bind the arena at the configured ctx; if that does not fit,
+        # retry once at the formula ctx_max, then fail loudly.
+        try:
+            self.backend.prepare(self.ctx)
+            return
+        except Exception as exc:
+            print("[worker %s] prepare(ctx=%d) failed (%s: %s)" % (self.worker_id, self.ctx, type(exc).__name__, exc), flush=True)
+        if self._ctx_max is not None and 0 < self._ctx_max < self.ctx:
+            print("[worker %s] degrading: retrying prepare() at formula ctx_max=%d" % (self.worker_id, self._ctx_max), flush=True)
+            self.backend.prepare(self._ctx_max)
+            self.ctx = int(self._ctx_max)
+            print("[worker %s] degraded bind OK at ctx=%d" % (self.worker_id, self.ctx), flush=True)
+            return
+        raise RuntimeError("prepare(ctx=%d) failed and no smaller formula ctx_max to degrade to (ctx_max=%s)" % (self.ctx, self._ctx_max))
 
     def close(self) -> None:
         if self._f is not None:
@@ -137,7 +200,7 @@ class Worker:
             "worker_id": self.worker_id,
             "backend": self.backend_name,
             "pool": self.pool,
-            "ctx_max": self.ctx,
+            "ctx_max": int(self._ctx_max) if self._ctx_max is not None else int(self.ctx),
         })
         msg = self._recv()
         if msg is None or msg.get("type") != "welcome":
