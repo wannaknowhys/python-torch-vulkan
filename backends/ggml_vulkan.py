@@ -373,6 +373,10 @@ class VulkanBackend(Backend):
         self.sampled_layers = tuple(fm.SAMPLED)
         self.hidden_size = fm.HIDDEN
         self.vocab_size = fm.VOCAB
+        from .base import load_model_metadata
+        meta = load_model_metadata(model_dir)
+        cfg_eos = _cfg_get(config, "EOS_IDS") or _cfg_get(config, "eos_ids")
+        self.eos_ids = tuple(int(x) for x in cfg_eos) if cfg_eos is not None else meta["eos_ids"]
         ALL, emb, w_final, layer_types, text_params = fm.load_all_weights()
         fm.LAYER_TYPES = layer_types
         # Phase 6c: weight bytes are the loaded F32 text weights

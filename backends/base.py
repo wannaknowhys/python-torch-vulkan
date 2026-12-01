@@ -41,6 +41,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import json
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,65 @@ import numpy as np
 STEER_LAYERS_DEFAULT = (15, 19)
 GATE_LAYER_DEFAULT = 19
 SAMPLED_LAYERS_DEFAULT = (3, 7, 11, 15, 19, 23)
+
+
+def load_model_metadata(model_dir: Path | str) -> dict[str, Any]:
+    """Read intrinsic model metadata from config.json + tokenizer_config.json.
+
+    Returns a dict with ``eos_ids``, ``sampled_layers``, ``hidden_size``,
+    ``vocab_size``, and ``think_end_id`` (all empty/None if absent).
+    """
+    mdir = Path(model_dir)
+    eos_list: list[int] = []
+    sampled_layers: list[int] = []
+    hidden_size: int | None = None
+    vocab_size: int | None = None
+    think_end_id: int | None = None
+
+    cfg_path = mdir / "config.json"
+    if cfg_path.is_file():
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        tcfg = raw_cfg.get("text_config") or raw_cfg
+        raw_eos = tcfg.get("eos_token_id", raw_cfg.get("eos_token_id"))
+        if isinstance(raw_eos, int):
+            eos_list.append(int(raw_eos))
+        elif isinstance(raw_eos, list):
+            for x in raw_eos:
+                if int(x) not in eos_list:
+                    eos_list.append(int(x))
+        ltypes = tcfg.get("layer_types") or []
+        sampled_layers = [i for i, t in enumerate(ltypes) if t == "full_attention"]
+        if tcfg.get("hidden_size") is not None:
+            hidden_size = int(tcfg["hidden_size"])
+        if tcfg.get("vocab_size") is not None:
+            vocab_size = int(tcfg["vocab_size"])
+
+    tok_cfg_path = mdir / "tokenizer_config.json"
+    if tok_cfg_path.is_file():
+        tconf = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+        decoder = tconf.get("added_tokens_decoder") or {}
+        content_to_id = {
+            info.get("content"): int(tid)
+            for tid, info in decoder.items()
+            if isinstance(info, dict) and info.get("content")
+        }
+        tok_eos = tconf.get("eos_token")
+        if isinstance(tok_eos, dict):
+            tok_eos = tok_eos.get("content")
+        if isinstance(tok_eos, str) and tok_eos in content_to_id:
+            tid = content_to_id[tok_eos]
+            if tid not in eos_list:
+                eos_list.append(tid)
+        if "</think>" in content_to_id:
+            think_end_id = content_to_id["</think>"]
+
+    return {
+        "eos_ids": tuple(eos_list),
+        "sampled_layers": tuple(sampled_layers),
+        "hidden_size": hidden_size,
+        "vocab_size": vocab_size,
+        "think_end_id": think_end_id,
+    }
 
 MIB = 1048576
 CTX_MAX_RESERVE_MIB = 512
@@ -157,6 +217,7 @@ class Backend(ABC):
     gate_layer: int = GATE_LAYER_DEFAULT
     hidden_size: int = 1024
     vocab_size: int = 248320
+    eos_ids: tuple[int, ...] = ()
 
     @abstractmethod
     def load(self, model_dir: Path | str, config: Any = None) -> None:

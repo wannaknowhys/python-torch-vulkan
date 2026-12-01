@@ -47,9 +47,26 @@ import numpy as np
 import torch
 from transformers import AutoModelForCausalLM
 
-from .base import Backend, PrefillResult, StepResult, check_logits_finite
+from .base import (
+    Backend,
+    PrefillResult,
+    StepResult,
+    check_logits_finite,
+    load_model_metadata,
+)
 
 SAMPLED_LAYERS = (3, 7, 11, 15, 19, 23)
+
+
+def _cfg_val(config: Any, *keys: str) -> Any:
+    if config is None:
+        return None
+    for k in keys:
+        if isinstance(config, dict) and k in config and config[k] is not None:
+            return config[k]
+        if hasattr(config, k) and getattr(config, k) is not None:
+            return getattr(config, k)
+    return None
 
 
 def _find_layers_and_norm(model: Any) -> tuple[Any, Any]:
@@ -150,15 +167,7 @@ class TorchBackend(Backend):
         self._model.eval()
         layers, final_norm = _find_layers_and_norm(self._model)
         self._layers, self._final_norm = layers, final_norm
-        last_layer_idx = len(layers) - 1
-        for layer_idx in SAMPLED_LAYERS:
-            mod = (
-                final_norm
-                if (layer_idx == last_layer_idx and final_norm is not None)
-                else layers[layer_idx]
-            )
-            self._handles.append(mod.register_forward_hook(self._make_hook(layer_idx)))
-        self.sampled_layers = SAMPLED_LAYERS
+        meta = load_model_metadata(model_dir)
         cfg = getattr(self._model.config, "text_config", self._model.config)
         layer_types = list(getattr(cfg, "layer_types", []))
         n_full = sum(1 for t in layer_types if t == "full_attention")
@@ -166,6 +175,28 @@ class TorchBackend(Backend):
         head_dim = int(getattr(cfg, "head_dim", 0))
         if n_full <= 0 or kv_heads <= 0 or head_dim <= 0:
             raise RuntimeError("cannot derive kv_bytes_per_token from model config")
+
+        cfg_eos = _cfg_val(config, "EOS_IDS", "eos_ids")
+        self.eos_ids = tuple(int(x) for x in cfg_eos) if cfg_eos is not None else meta["eos_ids"]
+        cfg_sampled = _cfg_val(config, "SAMPLED_LAYERS", "sampled_layers")
+        if cfg_sampled is not None:
+            self.sampled_layers = tuple(int(x) for x in cfg_sampled)
+        elif meta["sampled_layers"]:
+            self.sampled_layers = meta["sampled_layers"]
+        else:
+            derived = tuple(i for i, t in enumerate(layer_types) if t == "full_attention")
+            self.sampled_layers = derived or SAMPLED_LAYERS
+        self.hidden_size = int(getattr(cfg, "hidden_size", meta["hidden_size"] or self.hidden_size))
+        self.vocab_size = int(getattr(cfg, "vocab_size", meta["vocab_size"] or self.vocab_size))
+
+        last_layer_idx = len(layers) - 1
+        for layer_idx in self.sampled_layers:
+            mod = (
+                final_norm
+                if (layer_idx == last_layer_idx and final_norm is not None)
+                else layers[layer_idx]
+            )
+            self._handles.append(mod.register_forward_hook(self._make_hook(layer_idx)))
         dtype_bytes = int(torch.tensor([], dtype=self.torch_dtype).element_size())
         self._kv_bytes_per_token = 2 * n_full * kv_heads * head_dim * dtype_bytes
         self._weights_bytes = sum(
@@ -246,7 +277,7 @@ class TorchBackend(Backend):
         self._cache = None
         logits = out.logits[0].detach().float().cpu().numpy().astype(np.float32)
         sampled = {li: np.ascontiguousarray(self._cap[li], dtype=np.float32)
-                   for li in SAMPLED_LAYERS}
+                   for li in self.sampled_layers}
         return PrefillResult(logits=np.ascontiguousarray(logits), sampled=sampled,
                              logits_last=np.ascontiguousarray(logits[-1]))
 
@@ -267,7 +298,7 @@ class TorchBackend(Backend):
         check_logits_finite(logits, backend_name=self.name,
                             tok_id=int(tok_id), pos=int(pos))
         sampled = {li: np.ascontiguousarray(self._cap[li], dtype=np.float32)
-                   for li in SAMPLED_LAYERS}
+                   for li in self.sampled_layers}
         return StepResult(logits=np.ascontiguousarray(logits), sampled=sampled,
                           gate_h19=self._gate_h19)
 
